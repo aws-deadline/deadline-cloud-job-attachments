@@ -1,3 +1,8 @@
+## 0.3.0 (2026-11-30)
+
+### Bug Fixes
+* Incremental output downloads no longer fail with a `TypeError` if a queue's job attachment settings include fields this package doesn't recognize. Only the S3 bucket name and root prefix are read now, and any other fields are ignored. (#113)
+* Incremental output downloads no longer have to stop when one output manifest is missing. Callers can opt in to skipping a manifest that S3 reports as missing (404, or 403 when only some manifests are affected) and get back the IDs of the affected jobs. If every manifest returns 403, the download still fails, since that points to a permissions problem. The default behavior hasn't changed. (#113)
 ## 0.2.0 (2026-11-25)
 
 ### BREAKING CHANGES
