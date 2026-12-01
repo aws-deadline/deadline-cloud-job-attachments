@@ -7,14 +7,13 @@ import random
 import os
 import time
 from pathlib import Path, PurePosixPath
-from datetime import datetime
 
 import boto3
 import pytest
 from moto import mock_aws
 
 from deadline.job_attachments.asset_manifests.hash_algorithms import HashAlgorithm, hash_data
-from deadline.job_attachments.asset_manifests import BaseAssetManifest, BaseManifestPath
+from deadline.job_attachments.asset_manifests import BaseManifestPath
 from deadline.job_attachments.asset_manifests.v2023_03_03 import (
     AssetManifest,
     ManifestPath,
@@ -234,23 +233,22 @@ def test_manifest_and_output_downloads(tmp_path, extra_settings):
 
     # WHEN: Download all the output manifests for all the jobs we made, and make their paths absolute
     unmapped_paths: dict = {}
-    downloaded_manifests: list[tuple[datetime, BaseAssetManifest]] = (
-        _download_all_manifests_with_absolute_paths(
-            queue,
-            {job["jobId"]: job for job in jobs},
-            job_sessions,
-            {},
-            unmapped_paths,
-            boto3_session,
-            print,
-        )
+    downloaded_manifests, skipped_manifests = _download_all_manifests_with_absolute_paths(
+        queue,
+        {job["jobId"]: job for job in jobs},
+        job_sessions,
+        {},
+        unmapped_paths,
+        boto3_session,
+        print,
     )
 
     # THEN: There should be no unmapped paths because we provided {} for the path mapping applier
     assert unmapped_paths == {}
+    assert skipped_manifests == []
     # All the manifest paths should be absolute
-    for _, manifest in downloaded_manifests:
-        for manifest_path in manifest.paths:
+    for item in downloaded_manifests:
+        for manifest_path in item.manifest.paths:
             assert os.path.isabs(manifest_path.path)
 
     # WHEN: Merge all the manifests into one list of paths

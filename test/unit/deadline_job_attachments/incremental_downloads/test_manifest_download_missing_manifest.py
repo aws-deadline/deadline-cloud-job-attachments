@@ -18,6 +18,9 @@ import pytest
 
 from deadline.job_attachments._incremental_downloads._manifest_s3_downloads import (
     _download_all_manifests_with_absolute_paths,
+    _DownloadedManifest,
+    _merge_absolute_path_manifest_list,
+    _SkippedManifest,
 )
 from deadline.job_attachments.asset_manifests.hash_algorithms import HashAlgorithm
 from deadline.job_attachments.asset_manifests.v2023_03_03 import AssetManifest, ManifestPath
@@ -88,10 +91,8 @@ def _fake_manifest_download(status_codes: dict[str, int]):
 
 
 def _run(
-    tmp_path: Path,
-    status_codes: dict[str, int],
-    output_missing_manifest_job_ids: Optional[set[str]],
-) -> list:
+    tmp_path: Path, status_codes: dict[str, int], skip_missing_manifests: bool = True
+) -> tuple[list[_DownloadedManifest], list[_SkippedManifest]]:
     queue, jobs, job_sessions = _make_inputs(tmp_path)
     with patch(
         f"{MODULE}._get_asset_root_and_manifest_from_s3_with_last_modified",
@@ -104,12 +105,12 @@ def _run(
             {},
             {},
             boto3_session_for_s3=None,  # type: ignore[arg-type]
-            output_missing_manifest_job_ids=output_missing_manifest_job_ids,
+            skip_missing_manifests=skip_missing_manifests,
         )
 
 
-def _root_paths(downloaded_manifests: list) -> set[str]:
-    return {str(Path(manifest.paths[0].path).parent) for _, manifest in downloaded_manifests}
+def _root_paths(downloaded: list[_DownloadedManifest]) -> set[str]:
+    return {str(Path(item.manifest.paths[0].path).parent) for item in downloaded}
 
 
 @pytest.mark.parametrize(
@@ -121,15 +122,20 @@ def _root_paths(downloaded_manifests: list) -> set[str]:
 )
 def test_one_missing_manifest_is_skipped(tmp_path, caplog, status_code, expected_reason):
     # GIVEN one job whose output manifest returns a 404 or 403, and two that download
-    missing_job_ids: set[str] = set()
 
     # WHEN
     with caplog.at_level(logging.WARNING):
-        downloaded = _run(tmp_path, {JOB_IDS[1]: status_code}, missing_job_ids)
+        downloaded, skipped = _run(tmp_path, {JOB_IDS[1]: status_code})
 
-    # THEN the other two manifests are returned and the job is reported as missing
-    assert missing_job_ids == {JOB_IDS[1]}
+    # THEN the other two manifests are returned with their jobs, and the skipped one is
+    # reported with its job, key and status code
+    assert [item.job_id for item in downloaded] == [JOB_IDS[0], JOB_IDS[2]]
     assert _root_paths(downloaded) == {str(tmp_path / JOB_IDS[0]), str(tmp_path / JOB_IDS[2])}
+    assert all(JOB_IDS[1] not in item.manifest_s3_key for item in downloaded)
+    assert len(skipped) == 1
+    assert skipped[0].job_id == JOB_IDS[1]
+    assert skipped[0].status_code == status_code
+    assert JOB_IDS[1] in skipped[0].manifest_s3_key
     # The warning names the job and session action, but not the bucket or key
     assert expected_reason in caplog.text
     assert JOB_IDS[1] in caplog.text
@@ -140,7 +146,6 @@ def test_one_missing_manifest_is_skipped(tmp_path, caplog, status_code, expected
 
 def test_all_manifests_forbidden_raises(tmp_path, caplog):
     # GIVEN every manifest returns 403, which points at a permissions problem
-    missing_job_ids: set[str] = set()
     printed: list[str] = []
     queue, jobs, job_sessions = _make_inputs(tmp_path)
     fake = _fake_manifest_download({job_id: 403 for job_id in JOB_IDS})
@@ -169,12 +174,11 @@ def test_all_manifests_forbidden_raises(tmp_path, caplog):
             {},
             boto3_session_for_s3=None,  # type: ignore[arg-type]
             print_function_callback=printed.append,
-            output_missing_manifest_job_ids=missing_job_ids,
+            skip_missing_manifests=True,
         )
     assert exc_info.value.status_code == 403
     # The error raised is the one for the first manifest in the list
     assert JOB_IDS[0] in exc_info.value.key_or_prefix
-    assert missing_job_ids == set()
     # Nothing claims a manifest is being skipped, because none is
     assert "Skipping" not in caplog.text
     assert not any("Skipping" in str(line) for line in printed)
@@ -182,74 +186,83 @@ def test_all_manifests_forbidden_raises(tmp_path, caplog):
 
 def test_all_manifests_fail_with_mixed_403_and_404_are_skipped(tmp_path):
     # GIVEN every manifest fails, but not all with 403
-    missing_job_ids: set[str] = set()
 
     # WHEN
-    downloaded = _run(
-        tmp_path, {JOB_IDS[0]: 403, JOB_IDS[1]: 404, JOB_IDS[2]: 403}, missing_job_ids
-    )
+    downloaded, skipped = _run(tmp_path, {JOB_IDS[0]: 403, JOB_IDS[1]: 404, JOB_IDS[2]: 403})
 
-    # THEN they are all skipped rather than raised
+    # THEN they are all skipped rather than raised, in request order with their status codes
     assert downloaded == []
-    assert missing_job_ids == set(JOB_IDS)
+    assert [(item.job_id, item.status_code) for item in skipped] == [
+        (JOB_IDS[0], 403),
+        (JOB_IDS[1], 404),
+        (JOB_IDS[2], 403),
+    ]
 
 
-def test_no_manifests_with_set_returns_empty(tmp_path):
+def test_no_manifests_returns_empty_lists(tmp_path):
     # GIVEN no jobs have output manifests
     queue, _, _ = _make_inputs(tmp_path)
-    missing_job_ids: set[str] = set()
 
     # WHEN
-    downloaded = _download_all_manifests_with_absolute_paths(
+    downloaded, skipped = _download_all_manifests_with_absolute_paths(
         queue,
         {},
         {},
         {},
         {},
         boto3_session_for_s3=None,  # type: ignore[arg-type]
-        output_missing_manifest_job_ids=missing_job_ids,
+        skip_missing_manifests=True,
     )
 
     # THEN nothing is returned or reported, and nothing is raised
     assert downloaded == []
-    assert missing_job_ids == set()
+    assert skipped == []
 
 
 def test_all_manifests_not_found_are_skipped(tmp_path):
     # GIVEN every manifest returns 404
-    missing_job_ids: set[str] = set()
 
     # WHEN
-    downloaded = _run(tmp_path, {job_id: 404 for job_id in JOB_IDS}, missing_job_ids)
+    downloaded, skipped = _run(tmp_path, {job_id: 404 for job_id in JOB_IDS})
 
-    # THEN nothing is returned and every job is reported as missing
+    # THEN nothing is downloaded and every job's manifest is reported as skipped
     assert downloaded == []
-    assert missing_job_ids == set(JOB_IDS)
+    assert [item.job_id for item in skipped] == JOB_IDS
 
 
 def test_other_errors_still_raise(tmp_path):
     # GIVEN one manifest returns a 500
-    missing_job_ids: set[str] = set()
-
     # WHEN/THEN it is raised
     with pytest.raises(JobAttachmentsS3ClientError) as exc_info:
-        _run(tmp_path, {JOB_IDS[0]: 500}, missing_job_ids)
+        _run(tmp_path, {JOB_IDS[0]: 500})
     assert exc_info.value.status_code == 500
 
 
 @pytest.mark.parametrize("status_code", [403, 404])
 def test_default_still_raises_on_missing_manifest(tmp_path, status_code):
-    # GIVEN the caller doesn't pass output_missing_manifest_job_ids
+    # GIVEN the caller doesn't ask to skip missing manifests
     # WHEN/THEN a missing manifest is raised, as before
     with pytest.raises(JobAttachmentsS3ClientError) as exc_info:
-        _run(tmp_path, {JOB_IDS[0]: status_code}, None)
+        _run(tmp_path, {JOB_IDS[0]: status_code}, skip_missing_manifests=False)
     assert exc_info.value.status_code == status_code
 
 
 def test_no_errors_returns_every_manifest(tmp_path):
-    missing_job_ids: set[str] = set()
+    downloaded, skipped = _run(tmp_path, {})
 
-    downloaded = _run(tmp_path, {}, missing_job_ids)
+    assert [item.job_id for item in downloaded] == JOB_IDS
+    assert skipped == []
 
-    assert len(downloaded) == len(JOB_IDS)
-    assert missing_job_ids == set()
+
+def test_merge_ignores_skipped_manifests(tmp_path):
+    # GIVEN one of three manifests was skipped
+    downloaded, _ = _run(tmp_path, {JOB_IDS[1]: 404})
+
+    # WHEN the downloaded manifests are merged
+    merged = _merge_absolute_path_manifest_list(downloaded)
+
+    # THEN only the files of the manifests that downloaded are listed
+    assert {str(Path(path.path).parent) for path in merged} == {
+        str(tmp_path / JOB_IDS[0]),
+        str(tmp_path / JOB_IDS[2]),
+    }
