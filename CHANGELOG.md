@@ -1,3 +1,7 @@
+## 0.3.1 (2026-12-02)
+
+### Bug Fixes
+* Fixed an issue where a job with a missing (404) or inaccessible (403) output manifest caused `deadline queue sync-output` to stop tracking per-job and per-task download status for every job in that run. Download results now identify which job and manifest each entry belongs to, and downloaded and skipped manifests are returned as separate lists. (#116)
 ## 0.3.0 (2026-11-30)
 
 ### Bug Fixes
