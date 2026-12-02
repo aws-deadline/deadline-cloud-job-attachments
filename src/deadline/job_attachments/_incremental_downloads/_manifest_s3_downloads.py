@@ -3,11 +3,14 @@ from __future__ import annotations
 
 __all__ = [
     "_add_output_manifests_from_s3",
+    "_DownloadedManifest",
+    "_SkippedManifest",
     "_download_all_manifests_with_absolute_paths",
     "_merge_absolute_path_manifest_list",
     "_download_manifest_paths",
 ]
 
+from dataclasses import dataclass
 from typing import Any, Callable, DefaultDict, Optional
 from datetime import datetime, timezone
 import logging
@@ -207,6 +210,27 @@ def _add_output_manifests_from_s3(
             }
 
 
+@dataclass
+class _DownloadedManifest:
+    """An output manifest downloaded from S3, with its paths made absolute."""
+
+    job_id: str
+    manifest_s3_key: str
+    # LastModified of the S3 object holding the manifest
+    last_modified: datetime
+    manifest: BaseAssetManifest
+
+
+@dataclass
+class _SkippedManifest:
+    """An output manifest skipped because S3 reported it as not found or forbidden."""
+
+    job_id: str
+    manifest_s3_key: str
+    # 404, or 403, which S3 also returns for a missing key when the caller can't list the bucket
+    status_code: int
+
+
 def _download_manifest_and_make_paths_absolute(
     index: int,
     queue: dict[str, Any],
@@ -322,8 +346,8 @@ def _download_all_manifests_with_absolute_paths(
     boto3_session_for_s3: boto3.Session,
     print_function_callback: Callable[[Any], None] = lambda msg: None,
     *,
-    output_missing_manifest_job_ids: Optional[set[str]] = None,
-) -> list[tuple[datetime, BaseAssetManifest]]:
+    skip_missing_manifests: bool = False,
+) -> tuple[list[_DownloadedManifest], list[_SkippedManifest]]:
     """
     Downloads all the manifest files that are in the session_actions of job_sessions, and uses the rootPath
     values taken from the job to make all the paths in the manifest absolute.
@@ -339,17 +363,18 @@ def _download_all_manifests_with_absolute_paths(
         output_unmapped_paths: A mapping from the job id to a list of all the paths that were not mapped
             and therefore will not be downloaded.
         print_function_callback: Callback for printing output to the terminal or log.
-        output_missing_manifest_job_ids: If None (the default), any error downloading a manifest is raised.
-            If a set, a manifest that S3 reports as not found (404) or forbidden (403, which S3 also
-            returns for a missing key when the caller can't list the bucket) is skipped, and its job id
-            is added to this set. If every manifest returns 403, the first 403 error is raised, because
+        skip_missing_manifests: If False (the default), any error downloading a manifest is raised.
+            If True, a manifest that S3 reports as not found (404) or forbidden (403, which S3 also
+            returns for a missing key when the caller can't list the bucket) is skipped and returned
+            in the skipped list. If every manifest returns 403, the first 403 error is raised, because
             that is a permissions problem rather than missing manifests. A 403 on only some manifests is
             skipped like a 404, so a partial permissions problem doesn't fail the call; callers should
-            report the job ids in this set to the user. Other errors are always raised.
+            report the skipped manifests to the user. Other errors are always raised.
 
     Returns:
-        A list of BaseAssetManifest objects containing local absolute file paths sorted by the last_modified timestamp.
-        Skipped manifests are left out of the list.
+        (downloaded, skipped): the manifests that downloaded, with local absolute file paths, and the
+        manifests that were skipped. Both are in the order _get_manifests_to_download returns them,
+        and each item names its job and manifest S3 key.
     """
     # Get the list of (rootPath, manifest_s3_key) tuples to download from S3.
     manifests_to_download: list[tuple[Optional[_PathMappingRuleApplier], str, str, str]] = (
@@ -398,12 +423,12 @@ def _download_all_manifests_with_absolute_paths(
             try:
                 future.result()
             except JobAttachmentsS3ClientError as e:
-                if output_missing_manifest_job_ids is None or e.status_code not in (403, 404):
+                if not skip_missing_manifests or e.status_code not in (403, 404):
                     raise
                 index, job_id, _ = futures[future]
                 skipped_manifests.append((index, job_id, e))
 
-    if skipped_manifests and output_missing_manifest_job_ids is not None:
+    if skipped_manifests:
         skipped_manifests.sort(key=lambda item: item[0])
         if len(skipped_manifests) == len(manifests_to_download) and all(
             e.status_code == 403 for _, _, e in skipped_manifests
@@ -423,8 +448,6 @@ def _download_all_manifests_with_absolute_paths(
             message = f"{reason} for job {job_id}, {session_action_id}. Skipping it."
             logger.warning(message)
             print_function_callback(f"Warning: {message}")
-        output_missing_manifest_job_ids.update(job_id for _, job_id, _ in skipped_manifests)
-        downloaded_manifests = [item for item in downloaded_manifests if item is not None]
 
     # Transform the unmapped paths into the output, grouping by job id
     for job_id, unmapped_path in unmapped_paths:
@@ -433,11 +456,31 @@ def _download_all_manifests_with_absolute_paths(
     duration = datetime.now(tz=timezone.utc) - start_time
     print_function_callback(f"...downloaded manifests in {duration}")
 
-    return downloaded_manifests
+    downloaded = [
+        _DownloadedManifest(
+            job_id=job_id,
+            manifest_s3_key=manifest_s3_key,
+            last_modified=result[0],
+            manifest=result[1],
+        )
+        for (_, job_id, _, manifest_s3_key), result in zip(
+            manifests_to_download, downloaded_manifests
+        )
+        if result is not None
+    ]
+    skipped = [
+        _SkippedManifest(
+            job_id=job_id,
+            manifest_s3_key=manifests_to_download[index][3],
+            status_code=error.status_code,
+        )
+        for index, job_id, error in skipped_manifests
+    ]
+    return downloaded, skipped
 
 
 def _merge_absolute_path_manifest_list(
-    downloaded_manifests: list[tuple[datetime, BaseAssetManifest]],
+    downloaded_manifests: list[_DownloadedManifest],
 ) -> list[BaseManifestPath]:
     """
     Given a list of manifests that contain absolute paths, uses the provided last modified timestamps
@@ -445,8 +488,8 @@ def _merge_absolute_path_manifest_list(
     for download.
 
     Args:
-        downloaded_manifests: A list of (last_modified_timestamp, manifest) tuples, where each last
-            modified timestamp is the LastModified datetime from the S3 object holding the manifest.
+        downloaded_manifests: The downloaded manifests, as returned by
+            _download_all_manifests_with_absolute_paths.
 
     Returns:
         A list of manifest paths to download, the result of merging the manifests.
@@ -457,11 +500,11 @@ def _merge_absolute_path_manifest_list(
 
     # Sort the manifests by last modified, so that we can overlay them
     # with later manifests overwriting files from earlier ones.
-    downloaded_manifests.sort(key=lambda item: item[0])
+    manifests = sorted(downloaded_manifests, key=lambda item: item.last_modified)
 
     merged_manifest_paths_dict = {}
-    for _, manifest in downloaded_manifests:
-        for manifest_path in manifest.paths:
+    for item in manifests:
+        for manifest_path in item.manifest.paths:
             merged_manifest_paths_dict[os.path.normcase(manifest_path.path)] = manifest_path
     return list(merged_manifest_paths_dict.values())
 
