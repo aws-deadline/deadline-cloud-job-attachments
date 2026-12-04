@@ -126,6 +126,40 @@ class _FileStatCache:
         return 0
 
 
+def _missing_files_error(missing_files: list[str]) -> MisconfiguredInputsError:
+    missing_files_list = "\n\t".join(sorted(missing_files))
+    return MisconfiguredInputsError(
+        "Some input files could not be found when they were processed. "
+        "They may have been removed or moved while processing was in progress."
+        f"\nMissing input files:\n\t{missing_files_list}"
+    )
+
+
+def _iter_hashing_results(
+    futures: dict[
+        concurrent.futures.Future[Tuple[FileStatus, int, base_manifest.BaseManifestPath]], Path
+    ],
+) -> Generator[Tuple[FileStatus, int, base_manifest.BaseManifestPath], None, None]:
+    """
+    Yield hashing results as they complete. Callers must iterate to the end: the error listing every missing file is raised only after all futures finish, and any other exception from a future propagates immediately.
+    """
+    missing_files: list[Path] = []
+    first_error: Optional[FileNotFoundError] = None
+    for future in concurrent.futures.as_completed(futures):
+        try:
+            result = future.result()
+        except FileNotFoundError as e:
+            logger.warning(f"Input file '{futures[future]}' was missing when it was hashed.")
+            missing_files.append(futures[future])
+            if first_error is None:
+                first_error = e
+            continue
+        yield result
+
+    if missing_files:
+        raise _missing_files_error([str(path) for path in missing_files]) from first_error
+
+
 # The default multipart upload chunk size is 8 MB. We used this to determine the small file threshold,
 # which is the chunk size multiplied by the small file threshold multiplier.
 S3_MULTIPART_UPLOAD_CHUNK_SIZE: int = 8388608  # 8 MB
@@ -1177,8 +1211,9 @@ class S3AssetManager:
                     ): path
                     for path in input_paths
                 }
-                for future in concurrent.futures.as_completed(futures):
-                    file_status, file_size, path_to_put_in_manifest = future.result()
+                for file_status, file_size, path_to_put_in_manifest in _iter_hashing_results(
+                    futures
+                ):
                     paths.append(path_to_put_in_manifest)
                     if progress_tracker:
                         if file_status == FileStatus.NEW or file_status == FileStatus.MODIFIED:
