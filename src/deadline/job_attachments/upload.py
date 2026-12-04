@@ -150,8 +150,8 @@ def _iter_hashing_results(
     if missing_files:
         missing_files_list = "\n\t".join(sorted(str(path) for path in missing_files))
         raise MisconfiguredInputsError(
-            "Some input files were removed or moved while they were being hashed. "
-            "Input files must stay in place until the submission finishes."
+            "Some input files were missing when they were hashed. "
+            "They may have been removed or moved while hashing was in progress."
             f"\nMissing input files:\n\t{missing_files_list}"
         ) from first_error
 
