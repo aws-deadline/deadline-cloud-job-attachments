@@ -37,6 +37,7 @@ from deadline.job_attachments._utils import (
 from deadline.job_attachments._diff import find_file_with_status
 from deadline.job_attachments.caches import HashCache, HashCacheEntry, S3CheckCacheEntry
 from deadline.job_attachments.exceptions import (
+    AssetSyncCancelledError,
     AssetSyncError,
     JobAttachmentsS3ClientError,
     MisconfiguredInputsError,
@@ -1779,7 +1780,10 @@ class TestUpload:
     ):
         # GIVEN
         root_dir = tmpdir.mkdir("root")
-        missing_file = root_dir.join("missing.txt")
+        present_file = root_dir.join("present.txt")
+        present_file.write("present")
+        missing_file_a = root_dir.join("a_missing.txt")
+        missing_file_b = root_dir.join("b_missing.txt")
         asset_manager = S3AssetManager(
             farm_id=farm_id,
             queue_id=queue_id,
@@ -1791,7 +1795,7 @@ class TestUpload:
         with pytest.raises(MisconfiguredInputsError) as exc_info:
             find_file_with_status(
                 asset_manager=asset_manager,
-                input_paths=[Path(missing_file)],
+                input_paths=[Path(missing_file_b), Path(present_file), Path(missing_file_a)],
                 root_path=str(root_dir),
                 update=False,
                 statuses=[FileStatus.NEW],
@@ -1799,19 +1803,30 @@ class TestUpload:
             )
 
         # THEN
-        assert str(exc_info.value).endswith(f"Missing input files:\n\t{missing_file}")
+        assert str(exc_info.value).endswith(
+            f"Missing input files:\n\t{missing_file_a}\n\t{missing_file_b}"
+        )
 
-    def test_iter_hashing_results_does_not_swallow_other_errors(self):
+    @pytest.mark.parametrize(
+        "other_error",
+        [ValueError("unrelated"), AssetSyncCancelledError("canceled")],
+        ids=["value_error", "canceled"],
+    )
+    def test_iter_hashing_results_propagates_other_errors_after_a_missing_file(self, other_error):
         # GIVEN
         missing_future: Future = Future()
         missing_future.set_exception(FileNotFoundError("gone"))
         failed_future: Future = Future()
-        failed_future.set_exception(ValueError("unrelated"))
+        failed_future.set_exception(other_error)
         futures = {missing_future: Path("missing.txt"), failed_future: Path("other.txt")}
 
         # WHEN / THEN
-        with pytest.raises(ValueError, match="unrelated"):
-            list(_iter_hashing_results(futures))
+        with patch(
+            f"{deadline.__package__}.job_attachments.upload.concurrent.futures.as_completed",
+            return_value=iter([missing_future, failed_future]),
+        ):
+            with pytest.raises(type(other_error)):
+                list(_iter_hashing_results(futures))
 
     @mock_aws
     def test_asset_management_misconfigured_inputs(self, farm_id, queue_id, tmpdir):

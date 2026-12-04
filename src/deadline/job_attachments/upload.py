@@ -131,7 +131,9 @@ def _iter_hashing_results(
         concurrent.futures.Future[Tuple[FileStatus, int, base_manifest.BaseManifestPath]], Path
     ],
 ) -> Generator[Tuple[FileStatus, int, base_manifest.BaseManifestPath], None, None]:
-    """Yield hashing results as they complete, raising only after every future finishes so all missing files are reported together."""
+    """
+    Yield hashing results as they complete. Callers must iterate to the end: the error listing every missing file is raised only after all futures finish, and any other exception from a future propagates immediately.
+    """
     missing_files: list[Path] = []
     first_error: Optional[FileNotFoundError] = None
     for future in concurrent.futures.as_completed(futures):
@@ -140,7 +142,8 @@ def _iter_hashing_results(
         except FileNotFoundError as e:
             logger.warning(f"Input file '{futures[future]}' was missing when it was hashed.")
             missing_files.append(futures[future])
-            first_error = first_error or e
+            if first_error is None:
+                first_error = e
             continue
         yield result
 
