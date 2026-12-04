@@ -34,7 +34,10 @@ from deadline.job_attachments._utils import (
     WINDOWS_MAX_PATH_LENGTH,
     _get_long_path_compatible_path,
 )
-from deadline.job_attachments._diff import find_file_with_status
+from deadline.job_attachments._diff import (
+    _fast_file_list_to_manifest_diff,
+    find_file_with_status,
+)
 from deadline.job_attachments.caches import HashCache, HashCacheEntry, S3CheckCacheEntry
 from deadline.job_attachments.exceptions import (
     AssetSyncCancelledError,
@@ -1806,6 +1809,28 @@ class TestUpload:
         assert str(exc_info.value).endswith(
             f"Missing input files:\n\t{missing_file_a}\n\t{missing_file_b}"
         )
+
+    def test_fast_file_list_to_manifest_diff_reports_every_file_missing_when_checked(self, tmpdir):
+        # GIVEN
+        root_dir = tmpdir.mkdir("root")
+        present_file = root_dir.join("present.txt")
+        present_file.write("present")
+        missing_file_a = root_dir.join("a_missing.txt")
+        missing_file_b = root_dir.join("b_missing.txt")
+
+        # WHEN
+        with pytest.raises(MisconfiguredInputsError) as exc_info:
+            _fast_file_list_to_manifest_diff(
+                root=str(root_dir),
+                current_files=[str(missing_file_b), str(present_file), str(missing_file_a)],
+                diff_manifest=MagicMock(paths=[]),
+            )
+
+        # THEN
+        assert str(exc_info.value).endswith(
+            f"Missing input files:\n\t{missing_file_a}\n\t{missing_file_b}"
+        )
+        assert isinstance(exc_info.value.__cause__, FileNotFoundError)
 
     @pytest.mark.parametrize(
         "other_error",

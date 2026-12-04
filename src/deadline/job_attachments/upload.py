@@ -126,6 +126,15 @@ class _FileStatCache:
         return 0
 
 
+def _missing_files_error(missing_files: list[str]) -> MisconfiguredInputsError:
+    missing_files_list = "\n\t".join(sorted(missing_files))
+    return MisconfiguredInputsError(
+        "Some input files could not be found when they were processed. "
+        "They may have been removed or moved while processing was in progress."
+        f"\nMissing input files:\n\t{missing_files_list}"
+    )
+
+
 def _iter_hashing_results(
     futures: dict[
         concurrent.futures.Future[Tuple[FileStatus, int, base_manifest.BaseManifestPath]], Path
@@ -148,12 +157,7 @@ def _iter_hashing_results(
         yield result
 
     if missing_files:
-        missing_files_list = "\n\t".join(sorted(str(path) for path in missing_files))
-        raise MisconfiguredInputsError(
-            "Some input files were missing when they were hashed. "
-            "They may have been removed or moved while hashing was in progress."
-            f"\nMissing input files:\n\t{missing_files_list}"
-        ) from first_error
+        raise _missing_files_error([str(path) for path in missing_files]) from first_error
 
 
 # The default multipart upload chunk size is 8 MB. We used this to determine the small file threshold,

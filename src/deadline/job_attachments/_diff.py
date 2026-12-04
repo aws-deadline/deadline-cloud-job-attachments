@@ -14,7 +14,11 @@ from deadline.job_attachments.asset_manifests.base_manifest import (
 )
 from deadline.job_attachments.caches.hash_cache import HashCache
 from deadline.job_attachments.models import AssetRootManifest, FileStatus, ManifestDiff
-from deadline.job_attachments.upload import S3AssetManager, _iter_hashing_results
+from deadline.job_attachments.upload import (
+    S3AssetManager,
+    _iter_hashing_results,
+    _missing_files_error,
+)
 
 
 def diff_manifest(
@@ -145,6 +149,8 @@ def _fast_file_list_to_manifest_diff(
 
     # Iterate for each file that we found in glob.
     root_relative_paths: List[str] = []
+    missing_files: List[str] = []
+    first_error: Optional[FileNotFoundError] = None
     for local_file in current_files:
         # Get the file's time stamp and size. We want to compare both.
         # From enabling CRT, sometimes timestamp update can fail.
@@ -153,7 +159,13 @@ def _fast_file_list_to_manifest_diff(
         # plain-form paths so downstream containment / manifest-key logic keeps working,
         # so callers that stat them must prefix per file. Without this, a walk that
         # succeeded on a non-longPathAware host would fail here with WinError 3.
-        file_stat = _get_long_path_compatible_path(local_file_path).stat()
+        try:
+            file_stat = _get_long_path_compatible_path(local_file_path).stat()
+        except FileNotFoundError as e:
+            missing_files.append(local_file)
+            if first_error is None:
+                first_error = e
+            continue
 
         # Compare the glob against the relative path we store in the manifest.
         # Save it to a list so we can look for deleted files.
@@ -187,6 +199,9 @@ def _fast_file_list_to_manifest_diff(
                 print_function_callback(
                     f"Found time difference at: {root_relative_path}, Status: FileStatus.MODIFIED"
                 )
+
+    if missing_files:
+        raise _missing_files_error(missing_files) from first_error
 
     # Find deleted files. Manifest store files in relative form.
     for manifest_file_path in diff_manifest.paths:
