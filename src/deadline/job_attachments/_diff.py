@@ -14,7 +14,7 @@ from deadline.job_attachments.asset_manifests.base_manifest import (
 )
 from deadline.job_attachments.caches.hash_cache import HashCache
 from deadline.job_attachments.models import AssetRootManifest, FileStatus, ManifestDiff
-from deadline.job_attachments.upload import S3AssetManager
+from deadline.job_attachments.upload import S3AssetManager, _iter_hashing_results
 
 
 def diff_manifest(
@@ -75,8 +75,7 @@ def find_file_with_status(
                 for path in input_paths
             }
             status_paths: List[tuple] = []
-            for future in concurrent.futures.as_completed(futures):
-                file_status, _, manifestPath = future.result()
+            for file_status, _, manifestPath in _iter_hashing_results(futures):
                 if file_status in statuses:
                     status_paths.append((file_status, manifestPath))
 

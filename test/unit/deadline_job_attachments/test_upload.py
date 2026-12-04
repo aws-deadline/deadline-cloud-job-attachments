@@ -7,6 +7,7 @@ Tests related to the uploading of assets.
 import os
 import shutil
 import sys
+from concurrent.futures import Future
 from copy import deepcopy
 from datetime import datetime
 from io import BytesIO
@@ -33,7 +34,8 @@ from deadline.job_attachments._utils import (
     WINDOWS_MAX_PATH_LENGTH,
     _get_long_path_compatible_path,
 )
-from deadline.job_attachments.caches import HashCacheEntry, S3CheckCacheEntry
+from deadline.job_attachments._diff import find_file_with_status
+from deadline.job_attachments.caches import HashCache, HashCacheEntry, S3CheckCacheEntry
 from deadline.job_attachments.exceptions import (
     AssetSyncError,
     JobAttachmentsS3ClientError,
@@ -59,7 +61,12 @@ from deadline.job_attachments.progress_tracker import (
     ProgressStatus,
     SummaryStatistics,
 )
-from deadline.job_attachments.upload import FileStatus, S3AssetManager, S3AssetUploader
+from deadline.job_attachments.upload import (
+    FileStatus,
+    S3AssetManager,
+    S3AssetUploader,
+    _iter_hashing_results,
+)
 from deadline.job_attachments.api import human_readable_file_size
 from ..conftest import is_windows_non_admin
 
@@ -1701,6 +1708,110 @@ class TestUpload:
             assert man_path.path == "test.txt"
             assert man_path.hash == "a"
             hash_cache.put_entry.assert_not_called()
+
+    def test_create_manifest_file_reports_every_file_missing_at_hash_time(
+        self, farm_id, queue_id, tmpdir
+    ):
+        # GIVEN
+        root_dir = tmpdir.mkdir("root")
+        present_file = root_dir.join("present.txt")
+        present_file.write("present")
+        missing_file_a = root_dir.join("a_missing.txt")
+        missing_file_b = root_dir.join("b_missing.txt")
+        asset_manager = S3AssetManager(
+            farm_id=farm_id,
+            queue_id=queue_id,
+            job_attachment_settings=self.job_attachment_s3_settings,
+            asset_manifest_version=ManifestVersion.v2023_03_03,
+        )
+
+        # WHEN
+        with HashCache(str(tmpdir.mkdir("cache"))) as hash_cache:
+            with pytest.raises(MisconfiguredInputsError) as exc_info:
+                asset_manager._create_manifest_file(
+                    [Path(missing_file_b), Path(present_file), Path(missing_file_a)],
+                    str(root_dir),
+                    hash_cache=hash_cache,
+                )
+            present_entry = hash_cache.get_entry(
+                str(Path(present_file).resolve()), HashAlgorithm.XXH128
+            )
+
+        # THEN
+        assert str(exc_info.value).endswith(
+            f"Missing input files:\n\t{missing_file_a}\n\t{missing_file_b}"
+        )
+        assert isinstance(exc_info.value.__cause__, FileNotFoundError)
+        assert present_entry is not None
+
+    def test_create_manifest_file_reports_file_removed_before_it_is_opened(
+        self, farm_id, queue_id, tmpdir
+    ):
+        # GIVEN
+        root_dir = tmpdir.mkdir("root")
+        test_file = root_dir.join("test.txt")
+        test_file.write("test")
+        asset_manager = S3AssetManager(
+            farm_id=farm_id,
+            queue_id=queue_id,
+            job_attachment_settings=self.job_attachment_s3_settings,
+            asset_manifest_version=ManifestVersion.v2023_03_03,
+        )
+
+        # WHEN
+        with (
+            patch(
+                f"{deadline.__package__}.job_attachments.upload.hash_file",
+                side_effect=FileNotFoundError("removed after the stat"),
+            ),
+            HashCache(str(tmpdir.mkdir("cache"))) as hash_cache,
+            pytest.raises(MisconfiguredInputsError) as exc_info,
+        ):
+            asset_manager._create_manifest_file(
+                [Path(test_file)], str(root_dir), hash_cache=hash_cache
+            )
+
+        # THEN
+        assert str(exc_info.value).endswith(f"Missing input files:\n\t{test_file}")
+
+    def test_find_file_with_status_reports_every_file_missing_at_hash_time(
+        self, farm_id, queue_id, tmpdir
+    ):
+        # GIVEN
+        root_dir = tmpdir.mkdir("root")
+        missing_file = root_dir.join("missing.txt")
+        asset_manager = S3AssetManager(
+            farm_id=farm_id,
+            queue_id=queue_id,
+            job_attachment_settings=self.job_attachment_s3_settings,
+            asset_manifest_version=ManifestVersion.v2023_03_03,
+        )
+
+        # WHEN
+        with pytest.raises(MisconfiguredInputsError) as exc_info:
+            find_file_with_status(
+                asset_manager=asset_manager,
+                input_paths=[Path(missing_file)],
+                root_path=str(root_dir),
+                update=False,
+                statuses=[FileStatus.NEW],
+                cache_dir=str(tmpdir.mkdir("cache")),
+            )
+
+        # THEN
+        assert str(exc_info.value).endswith(f"Missing input files:\n\t{missing_file}")
+
+    def test_iter_hashing_results_does_not_swallow_other_errors(self):
+        # GIVEN
+        missing_future: Future = Future()
+        missing_future.set_exception(FileNotFoundError("gone"))
+        failed_future: Future = Future()
+        failed_future.set_exception(ValueError("unrelated"))
+        futures = {missing_future: Path("missing.txt"), failed_future: Path("other.txt")}
+
+        # WHEN / THEN
+        with pytest.raises(ValueError, match="unrelated"):
+            list(_iter_hashing_results(futures))
 
     @mock_aws
     def test_asset_management_misconfigured_inputs(self, farm_id, queue_id, tmpdir):
