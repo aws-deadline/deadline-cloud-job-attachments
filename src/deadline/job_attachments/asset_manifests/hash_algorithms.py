@@ -2,6 +2,8 @@
 
 """Module that defines the hashing algorithms supported by this library."""
 
+# Preserve the existing public module alias for API compatibility.
+import io as io
 from enum import Enum
 
 from ..exceptions import UnsupportedHashingAlgorithmError
