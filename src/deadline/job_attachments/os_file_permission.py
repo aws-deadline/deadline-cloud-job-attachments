@@ -94,8 +94,8 @@ def _create_posix_directory_tree(
 
     gid = grp.getgrnam(os_group).gr_gid
     open_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-    root_fd = os.open(root, open_flags)
     directory_fds: list[int] = []
+    root_fd = os.open(root, open_flags)
 
     try:
         parent_fd = root_fd
@@ -107,7 +107,11 @@ def _create_posix_directory_tree(
                 pass
 
             directory_fd = os.open(component, open_flags, dir_fd=parent_fd)
-            directory_fds.append(directory_fd)
+            try:
+                directory_fds.append(directory_fd)
+            except BaseException:
+                os.close(directory_fd)
+                raise
             parent_fd = directory_fd
 
         for index, directory_fd in enumerate(directory_fds):

@@ -2673,6 +2673,47 @@ def test_create_posix_directory_tree_uses_leaf_and_parent_modes(tmp_path: Path):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX descriptor test")
+def test_create_posix_directory_tree_closes_descriptors_on_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    session_dir = tmp_path / "session"
+    session_dir.mkdir()
+    os_group, _ = _get_current_posix_group()
+    opened_fds: list[int] = []
+    closed_fds: list[int] = []
+    real_open = os.open
+    real_close = os.close
+
+    def tracking_open(*args: Any, **kwargs: Any) -> int:
+        descriptor = real_open(*args, **kwargs)
+        opened_fds.append(descriptor)
+        return descriptor
+
+    def tracking_close(descriptor: int) -> None:
+        closed_fds.append(descriptor)
+        real_close(descriptor)
+
+    def fail_fchown(*args: Any, **kwargs: Any) -> None:
+        raise OSError("injected fchown failure")
+
+    monkeypatch.setattr(os, "open", tracking_open)
+    monkeypatch.setattr(os, "close", tracking_close)
+    monkeypatch.setattr(os, "fchown", fail_fchown)
+
+    with pytest.raises(OSError, match="injected fchown failure"):
+        _create_posix_directory_tree(
+            root=session_dir,
+            relative_path=Path(VFS_CACHE_REL_PATH_IN_SESSION) / "DeadlineCloud" / "Data",
+            os_group=os_group,
+            leaf_mode=0o020,
+            parent_mode=0o020,
+        )
+
+    assert opened_fds
+    assert sorted(closed_fds) == sorted(opened_fds)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX descriptor test")
 def test_create_posix_directory_tree_rejects_leaf_symlink(tmp_path: Path):
     session_dir = tmp_path / "session"
     session_dir.mkdir()
