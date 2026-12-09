@@ -2600,6 +2600,15 @@ def test_handle_existing_vfs_success(
     assert result_manifest == merged_decoded
 
 
+def _get_current_posix_group() -> tuple[str, int]:
+    """Return the current POSIX group without importing grp during Windows test collection."""
+    import grp
+
+    effective_gid: int = os.getegid()  # type: ignore[attr-defined]
+    group_name: str = grp.getgrgid(effective_gid).gr_name  # type: ignore[attr-defined]
+    return group_name, effective_gid
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX descriptor test")
 @pytest.mark.parametrize(
     "support_directory",
@@ -2612,8 +2621,6 @@ def test_handle_existing_vfs_success(
 def test_mount_vfs_from_manifests_rejects_support_directory_symlink(
     tmp_path: Path, support_directory: str
 ):
-    import grp
-
     session_dir = tmp_path / "session"
     session_dir.mkdir()
     outside_dir = tmp_path / "outside"
@@ -2622,7 +2629,7 @@ def test_mount_vfs_from_manifests_rejects_support_directory_symlink(
     original_mode = stat.S_IMODE(outside_dir.stat().st_mode)
     (session_dir / support_directory).symlink_to(outside_dir, target_is_directory=True)
 
-    os_group = grp.getgrgid(os.getegid()).gr_name
+    os_group, _ = _get_current_posix_group()
     fs_permissions = PosixFileSystemPermissionSettings("test-user", os_group, 0o20, 0o20)
 
     with pytest.raises(OSError):
@@ -2642,8 +2649,6 @@ def test_mount_vfs_from_manifests_rejects_support_directory_symlink(
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX descriptor test")
 def test_create_posix_directory_tree_uses_leaf_and_parent_modes(tmp_path: Path):
-    import grp
-
     session_dir = tmp_path / "session"
     cache_dir = session_dir / VFS_CACHE_REL_PATH_IN_SESSION
     prefix_dir = cache_dir / "DeadlineCloud"
@@ -2652,7 +2657,7 @@ def test_create_posix_directory_tree_uses_leaf_and_parent_modes(tmp_path: Path):
     for directory in (cache_dir, prefix_dir, leaf_dir):
         directory.chmod(0o700)
 
-    os_group = grp.getgrgid(os.getegid()).gr_name
+    os_group, effective_gid = _get_current_posix_group()
     _create_posix_directory_tree(
         root=session_dir,
         relative_path=Path(VFS_CACHE_REL_PATH_IN_SESSION) / "DeadlineCloud" / "Data",
@@ -2664,13 +2669,11 @@ def test_create_posix_directory_tree_uses_leaf_and_parent_modes(tmp_path: Path):
     assert stat.S_IMODE(cache_dir.stat().st_mode) == 0o720
     assert stat.S_IMODE(prefix_dir.stat().st_mode) == 0o720
     assert stat.S_IMODE(leaf_dir.stat().st_mode) == 0o740
-    assert all(path.stat().st_gid == os.getegid() for path in (cache_dir, prefix_dir, leaf_dir))
+    assert all(path.stat().st_gid == effective_gid for path in (cache_dir, prefix_dir, leaf_dir))
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX descriptor test")
 def test_create_posix_directory_tree_rejects_leaf_symlink(tmp_path: Path):
-    import grp
-
     session_dir = tmp_path / "session"
     session_dir.mkdir()
     outside_dir = tmp_path / "outside"
@@ -2678,7 +2681,7 @@ def test_create_posix_directory_tree_rejects_leaf_symlink(tmp_path: Path):
     original_mode = stat.S_IMODE(outside_dir.stat().st_mode)
     (session_dir / VFS_MANIFEST_FOLDER_IN_SESSION).symlink_to(outside_dir, target_is_directory=True)
 
-    os_group = grp.getgrgid(os.getegid()).gr_name
+    os_group, _ = _get_current_posix_group()
     with pytest.raises(OSError):
         _create_posix_directory_tree(
             root=session_dir,
@@ -2692,8 +2695,6 @@ def test_create_posix_directory_tree_rejects_leaf_symlink(tmp_path: Path):
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX descriptor test")
 def test_create_posix_directory_tree_rejects_intermediate_symlink(tmp_path: Path):
-    import grp
-
     session_dir = tmp_path / "session"
     cache_dir = session_dir / VFS_CACHE_REL_PATH_IN_SESSION
     cache_dir.mkdir(parents=True)
@@ -2702,7 +2703,7 @@ def test_create_posix_directory_tree_rejects_intermediate_symlink(tmp_path: Path
     original_mode = stat.S_IMODE(outside_dir.stat().st_mode)
     (cache_dir / "DeadlineCloud").symlink_to(outside_dir, target_is_directory=True)
 
-    os_group = grp.getgrgid(os.getegid()).gr_name
+    os_group, _ = _get_current_posix_group()
     with pytest.raises(OSError):
         _create_posix_directory_tree(
             root=session_dir,
@@ -2733,9 +2734,8 @@ def test_mount_vfs_from_manifests(
     temp_dir = tempfile.TemporaryDirectory()
     temp_dir_path = Path(temp_dir.name)
     manifests_by_root = {"/some/root/one": manifest_one, "/some/root/two": manifest_two}
-    import grp
 
-    os_group = grp.getgrgid(os.getegid()).gr_name
+    os_group, _ = _get_current_posix_group()
     fs_permissions = PosixFileSystemPermissionSettings("test-user", os_group, 0o31, 0o66)
 
     cache_path = temp_dir_path / VFS_CACHE_REL_PATH_IN_SESSION
