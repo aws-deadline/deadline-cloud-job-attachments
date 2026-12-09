@@ -70,6 +70,7 @@ from .os_file_permission import (
     FileSystemPermissionSettings,
     PosixFileSystemPermissionSettings,
     WindowsFileSystemPermissionSettings,
+    _create_posix_directory_tree,
     _set_fs_group_for_posix,
     _set_fs_permission_for_windows,
 )
@@ -1205,27 +1206,32 @@ def mount_vfs_from_manifests(
     if not isinstance(fs_permission_settings, PosixFileSystemPermissionSettings):
         raise TypeError("VFS can only be mounted from manifests on posix file systems.")
     vfs_cache_dir: Path = session_dir / VFS_CACHE_REL_PATH_IN_SESSION
-    asset_cache_hash_path: Path = vfs_cache_dir
+    cache_relative_path = Path(VFS_CACHE_REL_PATH_IN_SESSION)
     if cas_prefix is not None:
-        asset_cache_hash_path = vfs_cache_dir / cas_prefix
-        _ensure_paths_within_directory(str(vfs_cache_dir), [str(asset_cache_hash_path)])
+        cache_relative_path /= cas_prefix
 
-    asset_cache_hash_path.mkdir(parents=True, exist_ok=True)
-
-    _set_fs_group([str(asset_cache_hash_path)], str(vfs_cache_dir), fs_permission_settings)
+    _create_posix_directory_tree(
+        root=session_dir,
+        relative_path=cache_relative_path,
+        os_group=fs_permission_settings.os_group,
+        leaf_mode=fs_permission_settings.file_mode,
+        parent_mode=fs_permission_settings.dir_mode,
+    )
 
     manifest_dir: Path = session_dir / VFS_MANIFEST_FOLDER_IN_SESSION
-    manifest_dir.mkdir(parents=True, exist_ok=True)
-    manifest_dir_permissions = VFS_MANIFEST_FOLDER_PERMISSIONS
-    manifest_dir_permissions.os_user = fs_permission_settings.os_user
-    manifest_dir_permissions.os_group = fs_permission_settings.os_group
+    _create_posix_directory_tree(
+        root=session_dir,
+        relative_path=Path(VFS_MANIFEST_FOLDER_IN_SESSION),
+        os_group=fs_permission_settings.os_group,
+        leaf_mode=VFS_MANIFEST_FOLDER_PERMISSIONS.file_mode,
+    )
 
-    _set_fs_group([str(manifest_dir)], str(manifest_dir), manifest_dir_permissions)
-
-    vfs_logs_dir: Path = session_dir / VFS_LOGS_FOLDER_IN_SESSION
-    vfs_logs_dir.mkdir(parents=True, exist_ok=True)
-
-    _set_fs_group([str(vfs_logs_dir)], str(vfs_logs_dir), fs_permission_settings)
+    _create_posix_directory_tree(
+        root=session_dir,
+        relative_path=Path(VFS_LOGS_FOLDER_IN_SESSION),
+        os_group=fs_permission_settings.os_group,
+        leaf_mode=fs_permission_settings.file_mode,
+    )
 
     for mount_point, manifest in manifests_by_root.items():
         # Validate the file paths to see if they are under the given download directory.
