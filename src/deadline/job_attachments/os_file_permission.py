@@ -103,6 +103,7 @@ def _create_posix_directory_tree(
             try:
                 os.mkdir(component, mode=0o777, dir_fd=parent_fd)
             except FileExistsError:
+                # An existing entry is accepted only if the no-follow directory open below validates it.
                 pass
 
             directory_fd = os.open(component, open_flags, dir_fd=parent_fd)
