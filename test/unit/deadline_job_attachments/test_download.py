@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 
 from collections import Counter
 from dataclasses import dataclass, fields
@@ -94,6 +95,7 @@ from deadline.job_attachments.os_file_permission import (
     PosixFileSystemPermissionSettings,
     WindowsFileSystemPermissionSettings,
     WindowsPermissionEnum,
+    _create_posix_directory_tree,
     _set_fs_permission_for_windows,
 )
 from deadline.job_attachments.api import human_readable_file_size
@@ -2598,6 +2600,164 @@ def test_handle_existing_vfs_success(
     assert result_manifest == merged_decoded
 
 
+def _get_current_posix_group() -> tuple[str, int]:
+    """Return the current POSIX group without importing grp during Windows test collection."""
+    import grp
+
+    effective_gid: int = os.getegid()  # type: ignore[attr-defined]
+    group_name: str = grp.getgrgid(effective_gid).gr_name  # type: ignore[attr-defined]
+    return group_name, effective_gid
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX descriptor test")
+@pytest.mark.parametrize(
+    "support_directory",
+    [
+        VFS_CACHE_REL_PATH_IN_SESSION,
+        VFS_MANIFEST_FOLDER_IN_SESSION,
+        VFS_LOGS_FOLDER_IN_SESSION,
+    ],
+)
+def test_mount_vfs_from_manifests_rejects_support_directory_symlink(
+    tmp_path: Path, support_directory: str
+):
+    session_dir = tmp_path / "session"
+    session_dir.mkdir()
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_dir.chmod(0o750)
+    original_mode = stat.S_IMODE(outside_dir.stat().st_mode)
+    (session_dir / support_directory).symlink_to(outside_dir, target_is_directory=True)
+
+    os_group, _ = _get_current_posix_group()
+    fs_permissions = PosixFileSystemPermissionSettings("test-user", os_group, 0o20, 0o20)
+
+    with pytest.raises(OSError):
+        mount_vfs_from_manifests(
+            "test-bucket",
+            {},
+            boto3_session=boto3.Session(region_name="us-west-2"),
+            session_dir=session_dir,
+            os_env_vars={},
+            fs_permission_settings=fs_permissions,
+            cas_prefix="cas/test",
+        )
+
+    assert stat.S_IMODE(outside_dir.stat().st_mode) == original_mode
+    assert not (outside_dir / "cas").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX descriptor test")
+def test_create_posix_directory_tree_uses_leaf_and_parent_modes(tmp_path: Path):
+    session_dir = tmp_path / "session"
+    cache_dir = session_dir / VFS_CACHE_REL_PATH_IN_SESSION
+    prefix_dir = cache_dir / "DeadlineCloud"
+    leaf_dir = prefix_dir / "Data"
+    leaf_dir.mkdir(parents=True)
+    for directory in (cache_dir, prefix_dir, leaf_dir):
+        directory.chmod(0o700)
+
+    os_group, effective_gid = _get_current_posix_group()
+    _create_posix_directory_tree(
+        root=session_dir,
+        relative_path=Path(VFS_CACHE_REL_PATH_IN_SESSION) / "DeadlineCloud" / "Data",
+        os_group=os_group,
+        leaf_mode=0o040,
+        parent_mode=0o020,
+    )
+
+    assert stat.S_IMODE(cache_dir.stat().st_mode) == 0o720
+    assert stat.S_IMODE(prefix_dir.stat().st_mode) == 0o720
+    assert stat.S_IMODE(leaf_dir.stat().st_mode) == 0o740
+    assert all(path.stat().st_gid == effective_gid for path in (cache_dir, prefix_dir, leaf_dir))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX descriptor test")
+def test_create_posix_directory_tree_closes_descriptors_on_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    session_dir = tmp_path / "session"
+    session_dir.mkdir()
+    os_group, _ = _get_current_posix_group()
+    opened_fds: list[int] = []
+    closed_fds: list[int] = []
+    real_open = os.open
+    real_close = os.close
+
+    def tracking_open(*args: Any, **kwargs: Any) -> int:
+        descriptor = real_open(*args, **kwargs)
+        opened_fds.append(descriptor)
+        return descriptor
+
+    def tracking_close(descriptor: int) -> None:
+        closed_fds.append(descriptor)
+        real_close(descriptor)
+
+    def fail_fchown(*args: Any, **kwargs: Any) -> None:
+        raise OSError("injected fchown failure")
+
+    monkeypatch.setattr(os, "open", tracking_open)
+    monkeypatch.setattr(os, "close", tracking_close)
+    monkeypatch.setattr(os, "fchown", fail_fchown)
+
+    with pytest.raises(OSError, match="injected fchown failure"):
+        _create_posix_directory_tree(
+            root=session_dir,
+            relative_path=Path(VFS_CACHE_REL_PATH_IN_SESSION) / "DeadlineCloud" / "Data",
+            os_group=os_group,
+            leaf_mode=0o020,
+            parent_mode=0o020,
+        )
+
+    assert opened_fds
+    assert sorted(closed_fds) == sorted(opened_fds)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX descriptor test")
+def test_create_posix_directory_tree_rejects_leaf_symlink(tmp_path: Path):
+    session_dir = tmp_path / "session"
+    session_dir.mkdir()
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir(mode=0o750)
+    original_mode = stat.S_IMODE(outside_dir.stat().st_mode)
+    (session_dir / VFS_MANIFEST_FOLDER_IN_SESSION).symlink_to(outside_dir, target_is_directory=True)
+
+    os_group, _ = _get_current_posix_group()
+    with pytest.raises(OSError):
+        _create_posix_directory_tree(
+            root=session_dir,
+            relative_path=Path(VFS_MANIFEST_FOLDER_IN_SESSION),
+            os_group=os_group,
+            leaf_mode=0o064,
+        )
+
+    assert stat.S_IMODE(outside_dir.stat().st_mode) == original_mode
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX descriptor test")
+def test_create_posix_directory_tree_rejects_intermediate_symlink(tmp_path: Path):
+    session_dir = tmp_path / "session"
+    cache_dir = session_dir / VFS_CACHE_REL_PATH_IN_SESSION
+    cache_dir.mkdir(parents=True)
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir(mode=0o750)
+    original_mode = stat.S_IMODE(outside_dir.stat().st_mode)
+    (cache_dir / "DeadlineCloud").symlink_to(outside_dir, target_is_directory=True)
+
+    os_group, _ = _get_current_posix_group()
+    with pytest.raises(OSError):
+        _create_posix_directory_tree(
+            root=session_dir,
+            relative_path=Path(VFS_CACHE_REL_PATH_IN_SESSION) / "DeadlineCloud" / "Data",
+            os_group=os_group,
+            leaf_mode=0o020,
+            parent_mode=0o020,
+        )
+
+    assert not (outside_dir / "Data").exists()
+    assert stat.S_IMODE(outside_dir.stat().st_mode) == original_mode
+
+
 @pytest.mark.skipif(
     sys.platform == "win32",
     reason="This VFS test is currently not valid for windows - VFS is a linux only feature currently.",
@@ -2615,22 +2775,15 @@ def test_mount_vfs_from_manifests(
     temp_dir = tempfile.TemporaryDirectory()
     temp_dir_path = Path(temp_dir.name)
     manifests_by_root = {"/some/root/one": manifest_one, "/some/root/two": manifest_two}
-    fs_permissions = PosixFileSystemPermissionSettings("test-user", "test-group", 0o31, 0o66)
-    manifest_permissions = PosixFileSystemPermissionSettings(
-        fs_permissions.os_user,
-        fs_permissions.os_group,
-        VFS_MANIFEST_FOLDER_PERMISSIONS.dir_mode,
-        VFS_MANIFEST_FOLDER_PERMISSIONS.file_mode,
-    )
+
+    os_group, _ = _get_current_posix_group()
+    fs_permissions = PosixFileSystemPermissionSettings("test-user", os_group, 0o31, 0o66)
 
     cache_path = temp_dir_path / VFS_CACHE_REL_PATH_IN_SESSION
     manifest_path = temp_dir_path / VFS_MANIFEST_FOLDER_IN_SESSION
     logs_path = temp_dir_path / VFS_LOGS_FOLDER_IN_SESSION
 
     with (
-        patch(
-            f"{deadline.__package__}.job_attachments.download._set_fs_group",
-        ) as mock_set_vs_group,
         patch(
             f"{deadline.__package__}.job_attachments.download.handle_existing_vfs",
             return_value=merged_decoded,
@@ -2651,18 +2804,24 @@ def test_mount_vfs_from_manifests(
             fs_permission_settings=fs_permissions,
             cas_prefix="cas/test",
         )
-        # Were the cache and manifest folders created
-        assert os.path.isdir(cache_path)
+        assert os.path.isdir(cache_path / "cas/test")
         assert os.path.isdir(manifest_path)
-
-        #
-        # Did we attempt to assign the expected permissions
-        mock_set_vs_group.assert_has_calls(
-            [
-                call([str(cache_path / "cas/test")], str(cache_path), fs_permissions),
-                call([str(manifest_path)], str(manifest_path), manifest_permissions),
-                call([str(logs_path)], str(logs_path), fs_permissions),
-            ]
+        assert os.path.isdir(logs_path)
+        assert (
+            stat.S_IMODE((cache_path / "cas").stat().st_mode) & fs_permissions.dir_mode
+            == fs_permissions.dir_mode
+        )
+        assert (
+            stat.S_IMODE((cache_path / "cas/test").stat().st_mode) & fs_permissions.file_mode
+            == fs_permissions.file_mode
+        )
+        assert (
+            stat.S_IMODE(manifest_path.stat().st_mode) & VFS_MANIFEST_FOLDER_PERMISSIONS.file_mode
+            == VFS_MANIFEST_FOLDER_PERMISSIONS.file_mode
+        )
+        assert (
+            stat.S_IMODE(logs_path.stat().st_mode) & fs_permissions.file_mode
+            == fs_permissions.file_mode
         )
 
         mock_handle_existing.assert_has_calls(

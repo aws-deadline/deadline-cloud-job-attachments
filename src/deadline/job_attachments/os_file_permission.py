@@ -3,10 +3,11 @@
 import os
 from pathlib import Path
 import shutil
+import stat
 import sys
 from dataclasses import dataclass
 from enum import Enum
-from typing import List, Set, Union
+from typing import List, Optional, Set, Union
 
 from .exceptions import AssetSyncError, PathOutsideDirectoryError
 from ._utils import _get_long_path_compatible_path, _is_relative_to, _normalize_windows_path
@@ -67,6 +68,63 @@ class WindowsFileSystemPermissionSettings:
 FileSystemPermissionSettings = Union[
     PosixFileSystemPermissionSettings, WindowsFileSystemPermissionSettings
 ]
+
+
+def _create_posix_directory_tree(
+    root: Path,
+    relative_path: Path,
+    os_group: str,
+    leaf_mode: int,
+    parent_mode: Optional[int] = None,
+) -> None:
+    """Create and update a directory tree without following symbolic links.
+
+    Every component is opened relative to its already-open parent. The descriptors pin the
+    validated directories while ownership and permissions are changed, so a concurrent rename
+    cannot redirect an operation outside ``root``.
+    """
+    if sys.platform == "win32":
+        raise EnvironmentError("This function can only be executed on POSIX systems.")
+    if relative_path.is_absolute() or not relative_path.parts or ".." in relative_path.parts:
+        raise PathOutsideDirectoryError(
+            f"The provided path '{relative_path}' is not relative to the root directory: {root}"
+        )
+
+    import grp
+
+    gid = grp.getgrnam(os_group).gr_gid
+    open_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    directory_fds: list[int] = []
+    root_fd = os.open(root, open_flags)
+
+    try:
+        parent_fd = root_fd
+        for component in relative_path.parts:
+            try:
+                os.mkdir(component, mode=0o777, dir_fd=parent_fd)
+            except FileExistsError:
+                # An existing entry is accepted only if the no-follow directory open below validates it.
+                pass
+
+            directory_fd = os.open(component, open_flags, dir_fd=parent_fd)
+            try:
+                directory_fds.append(directory_fd)
+            except BaseException:
+                os.close(directory_fd)
+                raise
+            parent_fd = directory_fd
+
+        for index, directory_fd in enumerate(directory_fds):
+            added_mode = (
+                leaf_mode if index == len(directory_fds) - 1 or parent_mode is None else parent_mode
+            )
+            os.fchown(directory_fd, -1, gid)
+            current_mode = stat.S_IMODE(os.fstat(directory_fd).st_mode)
+            os.fchmod(directory_fd, current_mode | added_mode)
+    finally:
+        for directory_fd in reversed(directory_fds):
+            os.close(directory_fd)
+        os.close(root_fd)
 
 
 def _set_fs_group_for_posix(
