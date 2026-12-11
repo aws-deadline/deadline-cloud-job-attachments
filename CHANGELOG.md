@@ -1,3 +1,9 @@
+## 0.3.2 (2026-12-11)
+
+### Bug Fixes
+* Hashing large files is much faster because files are now read in 128 KiB chunks instead of the smaller Python default (8 KiB on Python 3.13 and earlier). Read sizes are now the same on every supported Python version, and the resulting hashes don't change. (#119)
+* If input files are removed or moved after a job submission starts but before they're hashed, you now get a single `MisconfiguredInputsError` that lists every missing file. Previously, the submission crashed with a `FileNotFoundError` stack trace that reported only the first missing file. (#118)
+* Virtual file system (VFS) setup now refuses to follow symbolic links when it prepares the cache, manifest, and log directories in the session directory. This prevents ownership and permission changes from being applied to an unintended location. (#120)
 ## 0.3.1 (2026-12-02)
 
 ### Bug Fixes
