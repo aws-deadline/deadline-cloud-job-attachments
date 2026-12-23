@@ -1177,6 +1177,44 @@ def handle_existing_vfs(
     return manifest
 
 
+def _get_bucket_region(s3_bucket: str, boto3_session: boto3.Session) -> Optional[str]:
+    """
+    Look up the Region of an S3 bucket with HeadBucket.
+
+    Returns the value of the ``x-amz-bucket-region`` response header, or None if the
+    lookup failed or the header was not returned.
+
+    A cross-Region HeadBucket relies on botocore's S3 Region redirector, so the S3 client
+    used here must not be pinned to an explicit endpoint URL or Region.
+    """
+    s3_client = get_s3_client(session=boto3_session)
+    region: Optional[str] = None
+    failure_reason: Optional[str] = None
+    try:
+        response = s3_client.head_bucket(Bucket=s3_bucket)
+    except ClientError as e:
+        # S3 includes x-amz-bucket-region on HeadBucket error responses too (e.g. a 403
+        # when the caller lacks s3:ListBucket), so read it from the error before giving up.
+        region = (
+            e.response.get("ResponseMetadata", {}).get("HTTPHeaders", {}).get("x-amz-bucket-region")
+        )
+        failure_reason = str(e)
+    except BotoCoreError as e:
+        failure_reason = str(e)
+    else:
+        region = (
+            response.get("ResponseMetadata", {}).get("HTTPHeaders", {}).get("x-amz-bucket-region")
+        )
+        failure_reason = "HeadBucket response did not include the x-amz-bucket-region header"
+
+    if region is None:
+        download_logger.warning(
+            f"Could not determine the Region of S3 bucket {s3_bucket}: {failure_reason}. "
+            f"Falling back to Region {boto3_session.region_name}."
+        )
+    return region
+
+
 def mount_vfs_from_manifests(
     s3_bucket: str,
     manifests_by_root: dict[str, BaseAssetManifest],
@@ -1233,6 +1271,17 @@ def mount_vfs_from_manifests(
         leaf_mode=fs_permission_settings.file_mode,
     )
 
+    # The VFS's S3 client does not follow cross-Region redirects, so it must be launched
+    # with the bucket's Region, which can differ from the session's Region.
+    region: Optional[str] = (
+        _get_bucket_region(s3_bucket, boto3_session) or boto3_session.region_name
+    )
+    if region != boto3_session.region_name:
+        download_logger.info(
+            f"S3 bucket {s3_bucket} is in Region {region}, which differs from the session "
+            f"Region {boto3_session.region_name}. Mounting the VFS with Region {region}."
+        )
+
     for mount_point, manifest in manifests_by_root.items():
         # Validate the file paths to see if they are under the given download directory.
         _ensure_paths_within_directory(
@@ -1251,7 +1300,9 @@ def mount_vfs_from_manifests(
 
         vfs_manager: VFSProcessManager = VFSProcessManager(
             s3_bucket,
-            boto3_session.region_name,
+            # region is None only when the session has no Region either; that value is
+            # passed through unchanged, as it was before the bucket Region lookup existed.
+            region,  # type: ignore[arg-type]
             manifest_path,
             mount_point,
             fs_permission_settings.os_user,

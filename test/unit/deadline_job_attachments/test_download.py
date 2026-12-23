@@ -13,6 +13,7 @@ from dataclasses import dataclass, fields
 from datetime import datetime
 from io import BytesIO
 import json
+from contextlib import nullcontext
 from pathlib import Path
 import sys
 import tempfile
@@ -21,7 +22,12 @@ from typing import Any, Callable, DefaultDict, List
 from unittest.mock import MagicMock, call, patch
 
 import boto3
-from botocore.exceptions import BotoCoreError, ClientError, ReadTimeoutError
+from botocore.exceptions import (
+    BotoCoreError,
+    ClientError,
+    EndpointConnectionError,
+    ReadTimeoutError,
+)
 from botocore.stub import Stubber
 
 import pytest
@@ -64,6 +70,7 @@ from deadline.job_attachments.download import (
     TEMP_DOWNLOAD_ADDED_CHARS_LENGTH,
 )
 from deadline.job_attachments import download
+from deadline.job_attachments._aws import aws_clients
 from deadline.job_attachments._utils import (
     WINDOWS_UNC_PATH_STRING_PREFIX,
     _get_long_path_compatible_path,
@@ -2847,6 +2854,228 @@ def test_mount_vfs_from_manifests(
         mock_vfs_start.assert_has_calls(
             [call(session_dir=temp_dir_path), call(session_dir=temp_dir_path)]
         )
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="This VFS test is currently not valid for windows - VFS is a linux only feature currently.",
+)
+class TestMountVfsFromManifestsBucketRegion:
+    """
+    Tests that mount_vfs_from_manifests launches the VFS with the S3 bucket's Region,
+    which can differ from the boto3 session's Region (e.g. multi-Region fleets).
+    """
+
+    SESSION_REGION = "us-west-2"
+    BUCKET = "test-bucket"
+
+    def _mount(
+        self,
+        tmp_path: Path,
+        s3_client: Any,
+        manifests_by_root: dict[str, Any],
+        boto3_session: boto3.Session | None = None,
+    ) -> MagicMock:
+        """
+        Run mount_vfs_from_manifests and return the VFSProcessManager mock. When s3_client
+        is None, the real get_s3_client is used with boto3_session.
+        """
+        os_group, _ = _get_current_posix_group()
+        fs_permissions = PosixFileSystemPermissionSettings("test-user", os_group, 0o31, 0o66)
+        if boto3_session is None:
+            boto3_session = boto3.Session(region_name=self.SESSION_REGION)
+        with (
+            (
+                patch.object(download, "get_s3_client", return_value=s3_client)
+                if s3_client is not None
+                else nullcontext()
+            ),
+            patch.object(
+                download, "handle_existing_vfs", side_effect=lambda manifest, **_: manifest
+            ),
+            patch.object(download, "_write_manifest_to_temp_file", return_value="/tmp/manifest"),
+            patch.object(download, "VFSProcessManager") as mock_vfs_manager,
+        ):
+            mount_vfs_from_manifests(
+                self.BUCKET,
+                manifests_by_root,
+                boto3_session=boto3_session,
+                session_dir=tmp_path,
+                os_env_vars={},
+                fs_permission_settings=fs_permissions,
+                cas_prefix="cas/test",
+            )
+        return mock_vfs_manager
+
+    @staticmethod
+    def _regions_passed(mock_vfs_manager: MagicMock) -> list[str]:
+        # region is the second positional argument of VFSProcessManager
+        return [c.args[1] for c in mock_vfs_manager.call_args_list]
+
+    def _stubbed_client(self) -> tuple[Any, Stubber]:
+        client = boto3.Session(region_name=self.SESSION_REGION).client("s3")
+        return client, Stubber(client)
+
+    def _manifests(self, test_manifest_one: dict, count: int = 1) -> dict[str, Any]:
+        manifest = decode_manifest(json.dumps(test_manifest_one))
+        return {f"/some/root/{i}": manifest for i in range(count)}
+
+    def test_uses_bucket_region_when_head_bucket_succeeds(
+        self, tmp_path: Path, test_manifest_one: dict, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        client, stubber = self._stubbed_client()
+        stubber.add_response(
+            "head_bucket",
+            {"ResponseMetadata": {"HTTPHeaders": {"x-amz-bucket-region": "us-east-2"}}},
+        )
+        with stubber, caplog.at_level("INFO", logger="deadline.job_attachments.download"):
+            mock_vfs_manager = self._mount(tmp_path, client, self._manifests(test_manifest_one))
+
+        assert self._regions_passed(mock_vfs_manager) == ["us-east-2"]
+        assert "us-east-2" in caplog.text
+        assert not [r for r in caplog.records if r.levelname == "WARNING"]
+
+    def test_uses_bucket_region_from_access_denied_error(
+        self, tmp_path: Path, test_manifest_one: dict
+    ) -> None:
+        client, stubber = self._stubbed_client()
+        # Real HeadBucket error responses have no body, so botocore uses the HTTP status
+        # code string ("403") as the error code.
+        stubber.add_client_error(
+            "head_bucket",
+            service_error_code="403",
+            service_message="Forbidden",
+            http_status_code=403,
+            response_meta={"HTTPHeaders": {"x-amz-bucket-region": "us-east-2"}},
+        )
+        with stubber:
+            mock_vfs_manager = self._mount(tmp_path, client, self._manifests(test_manifest_one))
+
+        assert self._regions_passed(mock_vfs_manager) == ["us-east-2"]
+
+    def test_falls_back_to_session_region_when_error_has_no_region_header(
+        self, tmp_path: Path, test_manifest_one: dict, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        client, stubber = self._stubbed_client()
+        stubber.add_client_error(
+            "head_bucket",
+            service_error_code="404",
+            service_message="Not Found",
+            http_status_code=404,
+        )
+        with stubber, caplog.at_level("WARNING", logger="deadline.job_attachments.download"):
+            mock_vfs_manager = self._mount(tmp_path, client, self._manifests(test_manifest_one))
+
+        assert self._regions_passed(mock_vfs_manager) == [self.SESSION_REGION]
+        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        assert len(warnings) == 1
+        assert self.BUCKET in warnings[0]
+        assert self.SESSION_REGION in warnings[0]
+        assert "404" in warnings[0]
+
+    def test_falls_back_to_session_region_on_botocore_error(
+        self, tmp_path: Path, test_manifest_one: dict, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        client = MagicMock()
+        client.head_bucket.side_effect = EndpointConnectionError(
+            endpoint_url="https://test-bucket.s3.us-west-2.amazonaws.com"
+        )
+        with caplog.at_level("WARNING", logger="deadline.job_attachments.download"):
+            mock_vfs_manager = self._mount(tmp_path, client, self._manifests(test_manifest_one))
+
+        assert self._regions_passed(mock_vfs_manager) == [self.SESSION_REGION]
+        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        assert len(warnings) == 1
+        assert self.BUCKET in warnings[0]
+        assert self.SESSION_REGION in warnings[0]
+        assert "Could not connect to the endpoint URL" in warnings[0]
+
+    def test_uses_session_region_without_warning_when_bucket_region_matches(
+        self, tmp_path: Path, test_manifest_one: dict, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        client, stubber = self._stubbed_client()
+        stubber.add_response(
+            "head_bucket",
+            {"ResponseMetadata": {"HTTPHeaders": {"x-amz-bucket-region": self.SESSION_REGION}}},
+        )
+        with stubber, caplog.at_level("INFO", logger="deadline.job_attachments.download"):
+            mock_vfs_manager = self._mount(tmp_path, client, self._manifests(test_manifest_one))
+
+        assert self._regions_passed(mock_vfs_manager) == [self.SESSION_REGION]
+        assert [
+            r
+            for r in caplog.records
+            if r.name == "deadline.job_attachments.download" and r.levelname in ("WARNING", "INFO")
+        ] == []
+
+    def test_falls_back_to_session_region_when_response_has_no_region_header(
+        self, tmp_path: Path, test_manifest_one: dict, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        client, stubber = self._stubbed_client()
+        stubber.add_response("head_bucket", {"ResponseMetadata": {"HTTPHeaders": {}}})
+        with stubber, caplog.at_level("WARNING", logger="deadline.job_attachments.download"):
+            mock_vfs_manager = self._mount(tmp_path, client, self._manifests(test_manifest_one))
+
+        assert self._regions_passed(mock_vfs_manager) == [self.SESSION_REGION]
+        warnings = [
+            r.getMessage()
+            for r in caplog.records
+            if r.name == "deadline.job_attachments.download" and r.levelname == "WARNING"
+        ]
+        assert len(warnings) == 1
+        assert "x-amz-bucket-region" in warnings[0]
+        assert self.BUCKET in warnings[0]
+        assert self.SESSION_REGION in warnings[0]
+
+    def test_uses_bucket_region_with_real_s3_client_sending_expected_bucket_owner(
+        self, tmp_path: Path, test_manifest_one: dict
+    ) -> None:
+        # A session object unique to this test, so get_s3_client's lru_cache returns the
+        # same client here and inside mount_vfs_from_manifests, and no other test's client.
+        session = boto3.Session(
+            region_name=self.SESSION_REGION,
+            aws_access_key_id="testing",
+            aws_secret_access_key="testing",
+        )
+        account_id = "123456789012"
+        with patch.object(aws_clients, "get_account_id", return_value=account_id):
+            client = aws_clients.get_s3_client(session=session)
+            stubber = Stubber(client)
+            stubber.add_response(
+                "head_bucket",
+                {"ResponseMetadata": {"HTTPHeaders": {"x-amz-bucket-region": "us-east-2"}}},
+                {"Bucket": self.BUCKET, "ExpectedBucketOwner": account_id},
+            )
+            with stubber:
+                mock_vfs_manager = self._mount(
+                    tmp_path, None, self._manifests(test_manifest_one), boto3_session=session
+                )
+                stubber.assert_no_pending_responses()
+
+        assert self._regions_passed(mock_vfs_manager) == ["us-east-2"]
+
+    def test_looks_up_bucket_region_once_for_multiple_roots(
+        self, tmp_path: Path, test_manifest_one: dict
+    ) -> None:
+        client, stubber = self._stubbed_client()
+        stubber.add_response(
+            "head_bucket",
+            {"ResponseMetadata": {"HTTPHeaders": {"x-amz-bucket-region": "us-east-2"}}},
+            {"Bucket": self.BUCKET},
+        )
+        with (
+            stubber,
+            patch.object(client, "head_bucket", wraps=client.head_bucket) as spy_head_bucket,
+        ):
+            mock_vfs_manager = self._mount(
+                tmp_path, client, self._manifests(test_manifest_one, count=3)
+            )
+            stubber.assert_no_pending_responses()
+
+        # Extra calls would fail against the empty Stubber and be swallowed by the
+        # fallback path, so count the calls directly.
+        assert spy_head_bucket.call_count == 1
+        assert self._regions_passed(mock_vfs_manager) == ["us-east-2"] * 3
 
 
 def test_get_manifests_by_session_action_id_task_based():
