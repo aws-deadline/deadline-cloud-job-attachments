@@ -13,6 +13,7 @@ from dataclasses import dataclass, fields
 from datetime import datetime
 from io import BytesIO
 import json
+from contextlib import nullcontext
 from pathlib import Path
 import sys
 import tempfile
@@ -21,7 +22,13 @@ from typing import Any, Callable, DefaultDict, List
 from unittest.mock import MagicMock, call, patch
 
 import boto3
-from botocore.exceptions import BotoCoreError, ClientError, ReadTimeoutError
+from botocore.exceptions import (
+    BotoCoreError,
+    ClientError,
+    ConnectTimeoutError,
+    EndpointConnectionError,
+    ReadTimeoutError,
+)
 from botocore.stub import Stubber
 
 import pytest
@@ -64,6 +71,7 @@ from deadline.job_attachments.download import (
     TEMP_DOWNLOAD_ADDED_CHARS_LENGTH,
 )
 from deadline.job_attachments import download
+from deadline.job_attachments._aws import aws_clients
 from deadline.job_attachments._utils import (
     WINDOWS_UNC_PATH_STRING_PREFIX,
     _get_long_path_compatible_path,
@@ -2847,6 +2855,493 @@ def test_mount_vfs_from_manifests(
         mock_vfs_start.assert_has_calls(
             [call(session_dir=temp_dir_path), call(session_dir=temp_dir_path)]
         )
+
+
+class _FakeImdsResponse:
+    """A minimal stand-in for the HTTP response botocore's instance metadata fetcher reads."""
+
+    def __init__(self, status_code: int, text: str) -> None:
+        self.status_code = status_code
+        self.text = text
+        self.content = text.encode()
+        self.headers: dict[str, str] = {}
+
+
+def _fake_imds_send(availability_zone: str) -> Callable[[Any, Any], Any]:
+    """Return a URLLib3Session.send replacement that serves an IMDSv2 token and the given AZ."""
+
+    def fake_send(_self: Any, request: Any) -> Any:
+        if request.method == "PUT":
+            return _FakeImdsResponse(200, "fake-token")
+        return _FakeImdsResponse(200, availability_zone)
+
+    return fake_send
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="This VFS test is currently not valid for windows - VFS is a linux only feature currently.",
+)
+class _MountVfsRegionTestBase:
+    """Shared helpers for the mount_vfs_from_manifests Region tests."""
+
+    SESSION_REGION = "us-west-2"
+    BUCKET = "test-bucket"
+    LOGGER = "deadline.job_attachments.download"
+
+    def _mount(
+        self,
+        tmp_path: Path,
+        s3_client: Any,
+        manifests_by_root: dict[str, Any],
+        boto3_session: boto3.Session | None = None,
+    ) -> MagicMock:
+        """
+        Run mount_vfs_from_manifests and return the VFSProcessManager mock. When s3_client
+        is None, the real get_s3_client is used with boto3_session.
+        """
+        os_group, _ = _get_current_posix_group()
+        fs_permissions = PosixFileSystemPermissionSettings("test-user", os_group, 0o31, 0o66)
+        if boto3_session is None:
+            boto3_session = boto3.Session(region_name=self.SESSION_REGION)
+        with (
+            (
+                patch.object(download, "get_s3_client", return_value=s3_client)
+                if s3_client is not None
+                else nullcontext()
+            ),
+            patch.object(
+                download, "handle_existing_vfs", side_effect=lambda manifest, **_: manifest
+            ),
+            patch.object(download, "_write_manifest_to_temp_file", return_value="/tmp/manifest"),
+            patch.object(download, "VFSProcessManager") as mock_vfs_manager,
+        ):
+            mount_vfs_from_manifests(
+                self.BUCKET,
+                manifests_by_root,
+                boto3_session=boto3_session,
+                session_dir=tmp_path,
+                os_env_vars={},
+                fs_permission_settings=fs_permissions,
+                cas_prefix="cas/test",
+            )
+        return mock_vfs_manager
+
+    @staticmethod
+    def _regions_passed(mock_vfs_manager: MagicMock) -> list[str]:
+        # region is the second positional argument of VFSProcessManager
+        return [c.args[1] for c in mock_vfs_manager.call_args_list]
+
+    def _stubbed_client(self) -> tuple[Any, Stubber]:
+        client = boto3.Session(region_name=self.SESSION_REGION).client("s3")
+        return client, Stubber(client)
+
+    def _manifests(self, test_manifest_one: dict, count: int = 1) -> dict[str, Any]:
+        manifest = decode_manifest(json.dumps(test_manifest_one))
+        return {f"/some/root/{i}": manifest for i in range(count)}
+
+
+class TestMountVfsFromManifestsBucketRegion(_MountVfsRegionTestBase):
+    """
+    Tests that mount_vfs_from_manifests launches the VFS with the S3 bucket's Region,
+    which can differ from the boto3 session's Region (e.g. multi-Region fleets).
+    """
+
+    @pytest.fixture(autouse=True)
+    def no_instance_region(self) -> Any:
+        # These tests cover the HeadBucket path, which is used when instance metadata
+        # gives no Region.
+        with patch.object(download, "_get_instance_region", return_value=None) as mock:
+            yield mock
+
+    def test_uses_bucket_region_when_head_bucket_succeeds(
+        self, tmp_path: Path, test_manifest_one: dict, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        client, stubber = self._stubbed_client()
+        stubber.add_response(
+            "head_bucket",
+            {"ResponseMetadata": {"HTTPHeaders": {"x-amz-bucket-region": "us-east-2"}}},
+        )
+        with stubber, caplog.at_level("INFO", logger="deadline.job_attachments.download"):
+            mock_vfs_manager = self._mount(tmp_path, client, self._manifests(test_manifest_one))
+
+        assert self._regions_passed(mock_vfs_manager) == ["us-east-2"]
+        assert "us-east-2" in caplog.text
+        assert not [r for r in caplog.records if r.levelname == "WARNING"]
+
+    def test_uses_bucket_region_from_access_denied_error(
+        self, tmp_path: Path, test_manifest_one: dict
+    ) -> None:
+        client, stubber = self._stubbed_client()
+        # Real HeadBucket error responses have no body, so botocore uses the HTTP status
+        # code string ("403") as the error code.
+        stubber.add_client_error(
+            "head_bucket",
+            service_error_code="403",
+            service_message="Forbidden",
+            http_status_code=403,
+            response_meta={"HTTPHeaders": {"x-amz-bucket-region": "us-east-2"}},
+        )
+        with stubber:
+            mock_vfs_manager = self._mount(tmp_path, client, self._manifests(test_manifest_one))
+
+        assert self._regions_passed(mock_vfs_manager) == ["us-east-2"]
+
+    def test_falls_back_to_session_region_when_error_has_no_region_header(
+        self, tmp_path: Path, test_manifest_one: dict, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        client, stubber = self._stubbed_client()
+        stubber.add_client_error(
+            "head_bucket",
+            service_error_code="404",
+            service_message="Not Found",
+            http_status_code=404,
+        )
+        with stubber, caplog.at_level("WARNING", logger="deadline.job_attachments.download"):
+            mock_vfs_manager = self._mount(tmp_path, client, self._manifests(test_manifest_one))
+
+        assert self._regions_passed(mock_vfs_manager) == [self.SESSION_REGION]
+        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        assert len(warnings) == 1
+        assert self.BUCKET in warnings[0]
+        assert self.SESSION_REGION in warnings[0]
+        assert "404" in warnings[0]
+
+    def test_falls_back_to_session_region_on_botocore_error(
+        self, tmp_path: Path, test_manifest_one: dict, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        client = MagicMock()
+        client.head_bucket.side_effect = EndpointConnectionError(
+            endpoint_url="https://test-bucket.s3.us-west-2.amazonaws.com"
+        )
+        with caplog.at_level("WARNING", logger="deadline.job_attachments.download"):
+            mock_vfs_manager = self._mount(tmp_path, client, self._manifests(test_manifest_one))
+
+        assert self._regions_passed(mock_vfs_manager) == [self.SESSION_REGION]
+        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        assert len(warnings) == 1
+        assert self.BUCKET in warnings[0]
+        assert self.SESSION_REGION in warnings[0]
+        assert "Could not connect to the endpoint URL" in warnings[0]
+
+    def test_uses_session_region_without_warning_when_bucket_region_matches(
+        self, tmp_path: Path, test_manifest_one: dict, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        client, stubber = self._stubbed_client()
+        stubber.add_response(
+            "head_bucket",
+            {"ResponseMetadata": {"HTTPHeaders": {"x-amz-bucket-region": self.SESSION_REGION}}},
+        )
+        with stubber, caplog.at_level("INFO", logger="deadline.job_attachments.download"):
+            mock_vfs_manager = self._mount(tmp_path, client, self._manifests(test_manifest_one))
+
+        assert self._regions_passed(mock_vfs_manager) == [self.SESSION_REGION]
+        assert [
+            r
+            for r in caplog.records
+            if r.name == "deadline.job_attachments.download" and r.levelname in ("WARNING", "INFO")
+        ] == []
+
+    def test_falls_back_to_session_region_when_response_has_no_region_header(
+        self, tmp_path: Path, test_manifest_one: dict, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        client, stubber = self._stubbed_client()
+        stubber.add_response("head_bucket", {"ResponseMetadata": {"HTTPHeaders": {}}})
+        with stubber, caplog.at_level("WARNING", logger="deadline.job_attachments.download"):
+            mock_vfs_manager = self._mount(tmp_path, client, self._manifests(test_manifest_one))
+
+        assert self._regions_passed(mock_vfs_manager) == [self.SESSION_REGION]
+        warnings = [
+            r.getMessage()
+            for r in caplog.records
+            if r.name == "deadline.job_attachments.download" and r.levelname == "WARNING"
+        ]
+        assert len(warnings) == 1
+        assert "x-amz-bucket-region" in warnings[0]
+        assert self.BUCKET in warnings[0]
+        assert self.SESSION_REGION in warnings[0]
+
+    def test_uses_bucket_region_with_real_s3_client_sending_expected_bucket_owner(
+        self, tmp_path: Path, test_manifest_one: dict
+    ) -> None:
+        # A session object unique to this test, so get_s3_client's lru_cache returns the
+        # same client here and inside mount_vfs_from_manifests, and no other test's client.
+        session = boto3.Session(
+            region_name=self.SESSION_REGION,
+            aws_access_key_id="testing",
+            aws_secret_access_key="testing",
+        )
+        account_id = "123456789012"
+        with patch.object(aws_clients, "get_account_id", return_value=account_id):
+            client = aws_clients.get_s3_client(session=session)
+            stubber = Stubber(client)
+            stubber.add_response(
+                "head_bucket",
+                {"ResponseMetadata": {"HTTPHeaders": {"x-amz-bucket-region": "us-east-2"}}},
+                {"Bucket": self.BUCKET, "ExpectedBucketOwner": account_id},
+            )
+            with stubber:
+                mock_vfs_manager = self._mount(
+                    tmp_path, None, self._manifests(test_manifest_one), boto3_session=session
+                )
+                stubber.assert_no_pending_responses()
+
+        assert self._regions_passed(mock_vfs_manager) == ["us-east-2"]
+
+    def test_looks_up_bucket_region_once_for_multiple_roots(
+        self, tmp_path: Path, test_manifest_one: dict
+    ) -> None:
+        client, stubber = self._stubbed_client()
+        stubber.add_response(
+            "head_bucket",
+            {"ResponseMetadata": {"HTTPHeaders": {"x-amz-bucket-region": "us-east-2"}}},
+            {"Bucket": self.BUCKET},
+        )
+        with (
+            stubber,
+            patch.object(client, "head_bucket", wraps=client.head_bucket) as spy_head_bucket,
+        ):
+            mock_vfs_manager = self._mount(
+                tmp_path, client, self._manifests(test_manifest_one, count=3)
+            )
+            stubber.assert_no_pending_responses()
+
+        # Extra calls would fail against the empty Stubber and be swallowed by the
+        # fallback path, so count the calls directly.
+        assert spy_head_bucket.call_count == 1
+        assert self._regions_passed(mock_vfs_manager) == ["us-east-2"] * 3
+
+
+class TestMountVfsFromManifestsInstanceRegion(_MountVfsRegionTestBase):
+    """
+    Tests that mount_vfs_from_manifests prefers the EC2 instance Region from instance
+    metadata, then the bucket Region from HeadBucket, then the session Region.
+    """
+
+    SESSION_REGION = "us-east-1"
+
+    @pytest.fixture
+    def fetcher_cls(self) -> Any:
+        """Patch the instance metadata Region fetcher at the download module boundary."""
+        with patch.object(download, "InstanceMetadataRegionFetcher") as mock_cls:
+            yield mock_cls
+
+    def test_uses_instance_region_without_head_bucket(
+        self,
+        tmp_path: Path,
+        test_manifest_one: dict,
+        caplog: pytest.LogCaptureFixture,
+        fetcher_cls: MagicMock,
+    ) -> None:
+        client = MagicMock()
+        fetcher_cls.return_value.retrieve_region.return_value = "us-east-2"
+        with caplog.at_level("INFO", logger=self.LOGGER):
+            mock_vfs_manager = self._mount(tmp_path, client, self._manifests(test_manifest_one))
+
+        assert self._regions_passed(mock_vfs_manager) == ["us-east-2"]
+        client.head_bucket.assert_not_called()
+        infos = [r.getMessage() for r in caplog.records if r.name == self.LOGGER]
+        assert infos == [
+            "Mounting the VFS with Region us-east-2 (from instance metadata), which differs "
+            "from the session Region us-east-1."
+        ]
+
+    def test_uses_head_bucket_when_instance_region_unavailable(
+        self,
+        tmp_path: Path,
+        test_manifest_one: dict,
+        caplog: pytest.LogCaptureFixture,
+        fetcher_cls: MagicMock,
+    ) -> None:
+        client, stubber = self._stubbed_client()
+        stubber.add_response(
+            "head_bucket",
+            {"ResponseMetadata": {"HTTPHeaders": {"x-amz-bucket-region": "us-east-2"}}},
+        )
+        fetcher_cls.return_value.retrieve_region.return_value = None
+        with stubber, caplog.at_level("INFO", logger=self.LOGGER):
+            mock_vfs_manager = self._mount(tmp_path, client, self._manifests(test_manifest_one))
+            stubber.assert_no_pending_responses()
+
+        assert self._regions_passed(mock_vfs_manager) == ["us-east-2"]
+        infos = [r.getMessage() for r in caplog.records if r.levelname == "INFO"]
+        assert any(f"S3 bucket {self.BUCKET} is in Region us-east-2" in m for m in infos)
+        assert not any("instance metadata" in m for m in infos)
+
+    def test_uses_session_region_when_instance_and_bucket_region_unavailable(
+        self,
+        tmp_path: Path,
+        test_manifest_one: dict,
+        caplog: pytest.LogCaptureFixture,
+        fetcher_cls: MagicMock,
+    ) -> None:
+        client, stubber = self._stubbed_client()
+        stubber.add_client_error(
+            "head_bucket",
+            service_error_code="404",
+            service_message="Not Found",
+            http_status_code=404,
+        )
+        fetcher_cls.return_value.retrieve_region.return_value = None
+        with stubber, caplog.at_level("INFO", logger=self.LOGGER):
+            mock_vfs_manager = self._mount(tmp_path, client, self._manifests(test_manifest_one))
+
+        assert self._regions_passed(mock_vfs_manager) == [self.SESSION_REGION]
+        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        assert warnings == [
+            f"Could not determine the Region of S3 bucket {self.BUCKET}: An error occurred "
+            "(404) when calling the HeadBucket operation: Not Found. "
+            f"Falling back to Region {self.SESSION_REGION}."
+        ]
+
+    def test_falls_through_to_head_bucket_when_fetcher_raises(
+        self,
+        tmp_path: Path,
+        test_manifest_one: dict,
+        caplog: pytest.LogCaptureFixture,
+        fetcher_cls: MagicMock,
+    ) -> None:
+        client, stubber = self._stubbed_client()
+        stubber.add_response(
+            "head_bucket",
+            {"ResponseMetadata": {"HTTPHeaders": {"x-amz-bucket-region": "us-east-2"}}},
+        )
+        fetcher_cls.return_value.retrieve_region.side_effect = RuntimeError(
+            "unexpected IMDS failure"
+        )
+        with stubber, caplog.at_level("DEBUG", logger=self.LOGGER):
+            mock_vfs_manager = self._mount(tmp_path, client, self._manifests(test_manifest_one))
+            stubber.assert_no_pending_responses()
+
+        assert self._regions_passed(mock_vfs_manager) == ["us-east-2"]
+        assert not [r for r in caplog.records if r.levelname == "WARNING"]
+        assert any(
+            r.levelname == "DEBUG" and "unexpected IMDS failure" in r.getMessage()
+            for r in caplog.records
+        )
+
+    def test_uses_matching_instance_region_without_info_or_head_bucket(
+        self,
+        tmp_path: Path,
+        test_manifest_one: dict,
+        caplog: pytest.LogCaptureFixture,
+        fetcher_cls: MagicMock,
+    ) -> None:
+        client = MagicMock()
+        fetcher_cls.return_value.retrieve_region.return_value = self.SESSION_REGION
+        with caplog.at_level("INFO", logger=self.LOGGER):
+            mock_vfs_manager = self._mount(tmp_path, client, self._manifests(test_manifest_one))
+
+        assert self._regions_passed(mock_vfs_manager) == [self.SESSION_REGION]
+        client.head_bucket.assert_not_called()
+        assert [r for r in caplog.records if r.name == self.LOGGER] == []
+
+    def test_looks_up_instance_region_once_for_multiple_roots(
+        self, tmp_path: Path, test_manifest_one: dict, fetcher_cls: MagicMock
+    ) -> None:
+        client = MagicMock()
+        fetcher_cls.return_value.retrieve_region.return_value = "us-east-2"
+        mock_vfs_manager = self._mount(
+            tmp_path, client, self._manifests(test_manifest_one, count=3)
+        )
+
+        assert fetcher_cls.return_value.retrieve_region.call_count == 1
+        assert self._regions_passed(mock_vfs_manager) == ["us-east-2"] * 3
+
+    def test_falls_through_to_head_bucket_for_local_zone_instance(
+        self,
+        tmp_path: Path,
+        test_manifest_one: dict,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # botocore derives "us-west-2-lax-1" from the Local Zone AZ "us-west-2-lax-1a",
+        # which is not a Region, so the bucket Region from HeadBucket must be used.
+        monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "false")
+        client, stubber = self._stubbed_client()
+        stubber.add_response(
+            "head_bucket",
+            {"ResponseMetadata": {"HTTPHeaders": {"x-amz-bucket-region": "us-west-2"}}},
+        )
+        with (
+            patch("botocore.httpsession.URLLib3Session.send", _fake_imds_send("us-west-2-lax-1a")),
+            stubber,
+        ):
+            mock_vfs_manager = self._mount(tmp_path, client, self._manifests(test_manifest_one))
+            stubber.assert_no_pending_responses()
+
+        assert self._regions_passed(mock_vfs_manager) == ["us-west-2"]
+
+
+class TestGetInstanceRegion:
+    """Tests _get_instance_region against botocore's real fetcher with its HTTP layer stubbed."""
+
+    def test_returns_region_from_imdsv2(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "false")
+        sent: list[Any] = []
+
+        def fake_send(_self: Any, request: Any) -> Any:
+            sent.append(request)
+            if request.method == "PUT":
+                return _FakeImdsResponse(200, "fake-token")
+            return _FakeImdsResponse(200, "us-east-2b")
+
+        with patch("botocore.httpsession.URLLib3Session.send", fake_send):
+            assert download._get_instance_region() == "us-east-2"
+
+        assert [r.method for r in sent] == ["PUT", "GET"]
+        assert sent[0].url == "http://169.254.169.254/latest/api/token"
+        assert sent[1].url == (
+            "http://169.254.169.254/latest/meta-data/placement/availability-zone/"
+        )
+        assert sent[1].headers["x-aws-ec2-metadata-token"] == "fake-token"
+
+    def test_returns_none_when_imds_unreachable(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "false")
+
+        def fake_send(_self: Any, request: Any) -> Any:
+            raise ConnectTimeoutError(endpoint_url=request.url)
+
+        with patch("botocore.httpsession.URLLib3Session.send", fake_send):
+            assert download._get_instance_region() is None
+
+    def test_returns_none_for_local_zone(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "false")
+        with (
+            patch("botocore.httpsession.URLLib3Session.send", _fake_imds_send("us-west-2-lax-1a")),
+            caplog.at_level("DEBUG", logger="deadline.job_attachments.download"),
+        ):
+            assert download._get_instance_region() is None
+
+        assert [r.getMessage() for r in caplog.records if r.levelname == "DEBUG"] == [
+            "Ignoring instance metadata Region us-west-2-lax-1 because it is not a standard "
+            "Region name."
+        ]
+
+    @pytest.mark.parametrize(
+        ("region", "expected"),
+        [
+            pytest.param("us-east-1", True, id="us-east-1"),
+            pytest.param("eu-west-2", True, id="eu-west-2"),
+            pytest.param("ap-southeast-1", True, id="ap-southeast-1"),
+            pytest.param("us-gov-west-1", True, id="us-gov-west-1"),
+            pytest.param("cn-north-1", True, id="cn-north-1"),
+            pytest.param("us-west-2-lax-1", False, id="local-zone"),
+            pytest.param("us-east-1-wl1-bos-wlz-1", False, id="wavelength-zone"),
+            pytest.param("us-east-1a", False, id="availability-zone"),
+            pytest.param("", False, id="empty"),
+        ],
+    )
+    def test_standard_region_pattern(self, region: str, expected: bool) -> None:
+        assert bool(download._STANDARD_REGION_PATTERN.match(region)) is expected
+
+    def test_returns_none_when_imds_disabled(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+        send = MagicMock()
+        with patch("botocore.httpsession.URLLib3Session.send", send):
+            assert download._get_instance_region() is None
+        send.assert_not_called()
 
 
 def test_get_manifests_by_session_action_id_task_based():

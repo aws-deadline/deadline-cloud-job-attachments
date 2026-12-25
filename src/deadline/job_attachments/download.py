@@ -25,6 +25,7 @@ import boto3
 from boto3.s3.transfer import ProgressCallbackInvoker
 from botocore.client import BaseClient
 from botocore.exceptions import BotoCoreError, ClientError
+from botocore.utils import InstanceMetadataRegionFetcher
 
 from .asset_manifests.base_manifest import (
     BaseAssetManifest,
@@ -1177,6 +1178,77 @@ def handle_existing_vfs(
     return manifest
 
 
+_STANDARD_REGION_PATTERN = re.compile(r"^[a-z]{2}(-[a-z]+)+-\d+$")
+
+
+def _get_instance_region() -> Optional[str]:
+    """
+    Look up the Region of the EC2 instance this process runs on from instance metadata.
+
+    Returns None, without raising, when instance metadata is disabled, unreachable (for
+    example, off EC2), or does not give a Region.
+    """
+    try:
+        # A 1 second timeout and a single attempt bound the cost off EC2. When the metadata
+        # address drops packets, this takes up to about 2 seconds (the token request, then
+        # the IMDSv1 request). When the connection is refused, it returns quickly. Setting
+        # AWS_EC2_METADATA_DISABLED=true skips the lookup.
+        region = InstanceMetadataRegionFetcher(timeout=1, num_attempts=1).retrieve_region()
+    except Exception as e:
+        download_logger.debug(f"Could not get the Region from instance metadata: {e}")
+        return None
+    if not region:
+        download_logger.debug("Instance metadata did not provide a Region.")
+        return None
+    # botocore derives the Region by trimming the last character of the Availability Zone
+    # name, which gives a value such as "us-west-2-lax-1" in a Local Zone or Wavelength
+    # Zone. Only accept a standard Region name, and otherwise fall back to HeadBucket.
+    if not _STANDARD_REGION_PATTERN.match(region):
+        download_logger.debug(
+            f"Ignoring instance metadata Region {region} because it is not a standard Region name."
+        )
+        return None
+    return region
+
+
+def _get_bucket_region(s3_bucket: str, boto3_session: boto3.Session) -> Optional[str]:
+    """
+    Look up the Region of an S3 bucket with HeadBucket.
+
+    Returns the value of the ``x-amz-bucket-region`` response header, or None if the
+    lookup failed or the header was not returned.
+
+    A cross-Region HeadBucket relies on botocore's S3 Region redirector, so the S3 client
+    used here must not be pinned to an explicit endpoint URL or Region.
+    """
+    s3_client = get_s3_client(session=boto3_session)
+    region: Optional[str] = None
+    failure_reason: Optional[str] = None
+    try:
+        response = s3_client.head_bucket(Bucket=s3_bucket)
+    except ClientError as e:
+        # S3 includes x-amz-bucket-region on HeadBucket error responses too (e.g. a 403
+        # when the caller lacks s3:ListBucket), so read it from the error before giving up.
+        region = (
+            e.response.get("ResponseMetadata", {}).get("HTTPHeaders", {}).get("x-amz-bucket-region")
+        )
+        failure_reason = str(e)
+    except BotoCoreError as e:
+        failure_reason = str(e)
+    else:
+        region = (
+            response.get("ResponseMetadata", {}).get("HTTPHeaders", {}).get("x-amz-bucket-region")
+        )
+        failure_reason = "HeadBucket response did not include the x-amz-bucket-region header"
+
+    if region is None:
+        download_logger.warning(
+            f"Could not determine the Region of S3 bucket {s3_bucket}: {failure_reason}. "
+            f"Falling back to Region {boto3_session.region_name}."
+        )
+    return region
+
+
 def mount_vfs_from_manifests(
     s3_bucket: str,
     manifests_by_root: dict[str, BaseAssetManifest],
@@ -1233,6 +1305,27 @@ def mount_vfs_from_manifests(
         leaf_mode=fs_permission_settings.file_mode,
     )
 
+    # The VFS's S3 client does not follow cross-Region redirects, so it must be launched
+    # with the bucket's Region, which can differ from the session's Region. Job attachment
+    # buckets are validated to be in their queue's Region, and service-managed workers are
+    # given the bucket for their own Region, so the instance Region matches the bucket
+    # Region. HeadBucket covers hosts without instance metadata.
+    session_region: Optional[str] = boto3_session.region_name
+    region: Optional[str] = _get_instance_region()
+    if region is not None:
+        if region != session_region:
+            download_logger.info(
+                f"Mounting the VFS with Region {region} (from instance metadata), which "
+                f"differs from the session Region {session_region}."
+            )
+    else:
+        region = _get_bucket_region(s3_bucket, boto3_session) or session_region
+        if region != session_region:
+            download_logger.info(
+                f"S3 bucket {s3_bucket} is in Region {region}, which differs from the session "
+                f"Region {session_region}. Mounting the VFS with Region {region}."
+            )
+
     for mount_point, manifest in manifests_by_root.items():
         # Validate the file paths to see if they are under the given download directory.
         _ensure_paths_within_directory(
@@ -1251,7 +1344,9 @@ def mount_vfs_from_manifests(
 
         vfs_manager: VFSProcessManager = VFSProcessManager(
             s3_bucket,
-            boto3_session.region_name,
+            # region is None only when the session has no Region either; that value is
+            # passed through unchanged, as it was before the bucket Region lookup existed.
+            region,  # type: ignore[arg-type]
             manifest_path,
             mount_point,
             fs_permission_settings.os_user,

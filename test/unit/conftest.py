@@ -33,6 +33,8 @@ def aws_config(monkeypatch):
         monkeypatch.setenv("AWS_CONFIG_FILE", str(temp_file_path))
         monkeypatch.delenv("AWS_DEFAULT_PROFILE", raising=False)
         monkeypatch.delenv("AWS_PROFILE", raising=False)
+        # Keep unit tests from contacting the EC2 instance metadata service.
+        monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
 
         yield temp_file_path
 
